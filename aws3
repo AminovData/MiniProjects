@@ -11,3 +11,24 @@ Run log (etl_run_log): append-only history of every run
 Orchestration: Fabric Data Pipeline (Get Metadata → Lookup → If Condition → Stored procedure → update control → alert on failure), scheduled every 15 min
 Alerting: Teams/Outlook activity on failure
 Consumption: Power BI on the view or target table (Direct Lake)
+
+
+
+
+
+Write a T-SQL view in Microsoft Fabric (Lakehouse SQL analytics endpoint) that reads two Parquet sources via OneLake S3 shortcuts and joins them.
+
+- Source 1: /Files/<shortcut>/stage1_status/*.parquet (one row per table: table_name, status, end_ts)
+- Source 2: /Files/<shortcut>/stage2_status/*.parquet (one row per table: table_name, status, end_ts)
+- Read both with OPENROWSET(BULK ..., FORMAT = 'PARQUET') and an explicit WITH clause for column types.
+- Join on table_name with FULL OUTER JOIN so no table is lost if missing in one file.
+- Output: table_name, stage1_status, stage1_end_ts, stage2_status, stage2_end_ts.
+- I will provide the exact column names.
+
+
+
+Write Spark SQL to create Materialized Lake Views (MLVs) in a Microsoft Fabric Lakehouse. Cite Microsoft Learn docs for every feature you use.
+
+1. mlv_stage1: file-backed MLV (USING OneLake_Files, format parquet) over a OneLake S3 shortcut folder in the Lakehouse Files section: /Files/<shortcut>/stage1_status/. Columns: table_name, status, end_ts (cast to TIMESTAMP).
+2. mlv_stage2: same for /Files/<shortcut>/stage2_status/.
+3. mlv_pipeline_status: joins mlv_stage1 and mlv_stage2 with FULL OUTER JOIN on table_name. Output: table_name, stage1_status, stage1_end_ts, stage2_status, stage2_end_ts.
