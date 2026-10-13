@@ -1,0 +1,13 @@
+Name: Metadata-driven, event-gated incremental pipeline with a control (watermark) table and monitoring dashboard.
+
+Main parts:
+
+Source (AWS): S3 Parquet files + “ready” marker written after each successful load
+Access: OneLake S3 shortcut in Lakehouse Files (caching on)
+Join layer: T-SQL view (OPENROWSET over shortcut + Fabric table), real-time
+Materialization (optional): stored procedure doing incremental MERGE from the view into a target table
+Control table (etl_control): one row per table, last processed AWS timestamp, row watermark, status
+Run log (etl_run_log): append-only history of every run
+Orchestration: Fabric Data Pipeline (Get Metadata → Lookup → If Condition → Stored procedure → update control → alert on failure), scheduled every 15 min
+Alerting: Teams/Outlook activity on failure
+Consumption: Power BI on the view or target table (Direct Lake)
