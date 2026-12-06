@@ -29,3 +29,24 @@ SWITCH(TRUE(),
     NOT ISFILTERED('status'[Report Name]), "#F5F5F3",
     COUNTROWS('status') <> 1, "#FCEBEB",
     "#FFFFFF")
+
+
+
+
+
+
+
+Status Color =
+SWITCH(TRUE(),
+    NOT ISFILTERED('status'[Report Name]), "#2C6FB5",
+    COUNTROWS('status') <> 1, "#A32D2D",
+    "#3B6D11")
+
+
+
+
+Status Background =
+SWITCH(TRUE(),
+    NOT ISFILTERED('status'[Report Name]), "#F3F8FD",
+    COUNTROWS('status') <> 1, "#FCEBEB",
+    "#FFFFFF")
