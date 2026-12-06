@@ -1,34 +1,31 @@
-Name: Metadata-driven, event-gated incremental pipeline with a control (watermark) table and monitoring dashboard.
+1. Status Title
 
-Main parts:
+Status Title =
+SWITCH(TRUE(),
+    NOT ISFILTERED('status'[Report Name]), "🔍 Find your report",
+    COUNTROWS('status') <> 1, "⚠ No report found",
+    "")
 
-Source (AWS): S3 Parquet files + “ready” marker written after each successful load
-Access: OneLake S3 shortcut in Lakehouse Files (caching on)
-Join layer: T-SQL view (OPENROWSET over shortcut + Fabric table), real-time
-Materialization (optional): stored procedure doing incremental MERGE from the view into a target table
-Control table (etl_control): one row per table, last processed AWS timestamp, row watermark, status
-Run log (etl_run_log): append-only history of every run
-Orchestration: Fabric Data Pipeline (Get Metadata → Lookup → If Condition → Stored procedure → update control → alert on failure), scheduled every 15 min
-Alerting: Teams/Outlook activity on failure
-Consumption: Power BI on the view or target table (Direct Lake)
+2. Status Hint
 
+Status Hint =
+SWITCH(TRUE(),
+    NOT ISFILTERED('status'[Report Name]), "Enter the report name above to see when its data was updated.",
+    COUNTROWS('status') <> 1, "Check the spelling or contact the data team.",
+    "")
 
+3. Status Color
 
+Status Color =
+SWITCH(TRUE(),
+    NOT ISFILTERED('status'[Report Name]), "#5F5E5A",
+    COUNTROWS('status') <> 1, "#A32D2D",
+    "#3B6D11")
 
+4. Status Background
 
-Write a T-SQL view in Microsoft Fabric (Lakehouse SQL analytics endpoint) that reads two Parquet sources via OneLake S3 shortcuts and joins them.
-
-- Source 1: /Files/<shortcut>/stage1_status/*.parquet (one row per table: table_name, status, end_ts)
-- Source 2: /Files/<shortcut>/stage2_status/*.parquet (one row per table: table_name, status, end_ts)
-- Read both with OPENROWSET(BULK ..., FORMAT = 'PARQUET') and an explicit WITH clause for column types.
-- Join on table_name with FULL OUTER JOIN so no table is lost if missing in one file.
-- Output: table_name, stage1_status, stage1_end_ts, stage2_status, stage2_end_ts.
-- I will provide the exact column names.
-
-
-
-Write Spark SQL to create Materialized Lake Views (MLVs) in a Microsoft Fabric Lakehouse. Cite Microsoft Learn docs for every feature you use.
-
-1. mlv_stage1: file-backed MLV (USING OneLake_Files, format parquet) over a OneLake S3 shortcut folder in the Lakehouse Files section: /Files/<shortcut>/stage1_status/. Columns: table_name, status, end_ts (cast to TIMESTAMP).
-2. mlv_stage2: same for /Files/<shortcut>/stage2_status/.
-3. mlv_pipeline_status: joins mlv_stage1 and mlv_stage2 with FULL OUTER JOIN on table_name. Output: table_name, stage1_status, stage1_end_ts, stage2_status, stage2_end_ts.
+Status Background =
+SWITCH(TRUE(),
+    NOT ISFILTERED('status'[Report Name]), "#F5F5F3",
+    COUNTROWS('status') <> 1, "#FCEBEB",
+    "#FFFFFF")
