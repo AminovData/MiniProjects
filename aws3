@@ -50,3 +50,35 @@ SWITCH(TRUE(),
     NOT ISFILTERED('status'[Report Name]), "#F3F8FD",
     COUNTROWS('status') <> 1, "#FCEBEB",
     "#FFFFFF")
+
+
+
+
+
+
+
+
+Status Title =
+SWITCH(TRUE(),
+    NOT ISFILTERED('status'[Report Name]), "🔍 Find your report",
+    [Match Count] = 0, "⚠ No report found",
+    [Match Count] > 1, "🔎 Several reports match",
+    "")
+Status Hint =
+SWITCH(TRUE(),
+    NOT ISFILTERED('status'[Report Name]), "Enter the report name above to see when its data was updated.",
+    [Match Count] = 0, "Check the spelling or contact the data team.",
+    [Match Count] > 1, "Type the full report name to see one report.",
+    "")
+Status Color =
+SWITCH(TRUE(),
+    NOT ISFILTERED('status'[Report Name]), "#2C6FB5",
+    [Match Count] = 0, "#A32D2D",
+    [Match Count] > 1, "#854F0B",
+    "#3B6D11")
+Status Background =
+SWITCH(TRUE(),
+    NOT ISFILTERED('status'[Report Name]), "#F3F8FD",
+    [Match Count] = 0, "#FCEBEB",
+    [Match Count] > 1, "#FAEEDA",
+    "#FFFFFF")
