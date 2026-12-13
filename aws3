@@ -1,86 +1,47 @@
-1. Status Title
-
+Search Match
+DAX
+Search Match =
+IF (
+    ISFILTERED ( Search[SearchValue] ),
+    INT ( NOT ISEMPTY ( Search ) ),
+    0
+)
+Match Count
+DAX
+Match Count =
+IF (
+    ISFILTERED ( Search[SearchValue] ),
+    CALCULATE (
+        DISTINCTCOUNT ( dependencies[semantic_model] ),
+        FILTER ( VALUES ( dependencies[RowID] ), [Search Match] = 1 )
+    ),
+    DISTINCTCOUNT ( dependencies[semantic_model] )
+)
+Status Title
+DAX
 Status Title =
-SWITCH(TRUE(),
-    NOT ISFILTERED('status'[Report Name]), "🔍 Find your report",
-    COUNTROWS('status') <> 1, "⚠ No report found",
-    "")
-
-2. Status Hint
-
+SWITCH ( TRUE (),
+    NOT ISFILTERED ( Search[SearchValue] ), "🔍 Find your report",
+    [Match Count] = 0, "⚠ Nothing found",
+    [Match Count] > 1, "🔎 Several results match",
+    ""
+)
+Status Hint
+DAX
 Status Hint =
-SWITCH(TRUE(),
-    NOT ISFILTERED('status'[Report Name]), "Enter the report name above to see when its data was updated.",
-    COUNTROWS('status') <> 1, "Check the spelling or contact the data team.",
-    "")
-
-3. Status Color
-
+SWITCH ( TRUE (),
+    NOT ISFILTERED ( Search[SearchValue] ),
+        "Choose a field (report, semantic model or table) and type a name to search.",
+    [Match Count] = 0, "Check the spelling, try another field, or contact the data team.",
+    [Match Count] > 1, "Type a more specific name to narrow it down to one result.",
+    ""
+)
+Status Color
+DAX
 Status Color =
-SWITCH(TRUE(),
-    NOT ISFILTERED('status'[Report Name]), "#5F5E5A",
-    COUNTROWS('status') <> 1, "#A32D2D",
-    "#3B6D11")
-
-4. Status Background
-
-Status Background =
-SWITCH(TRUE(),
-    NOT ISFILTERED('status'[Report Name]), "#F5F5F3",
-    COUNTROWS('status') <> 1, "#FCEBEB",
-    "#FFFFFF")
-
-
-
-
-
-
-
-Status Color =
-SWITCH(TRUE(),
-    NOT ISFILTERED('status'[Report Name]), "#2C6FB5",
-    COUNTROWS('status') <> 1, "#A32D2D",
-    "#3B6D11")
-
-
-
-
-Status Background =
-SWITCH(TRUE(),
-    NOT ISFILTERED('status'[Report Name]), "#F3F8FD",
-    COUNTROWS('status') <> 1, "#FCEBEB",
-    "#FFFFFF")
-
-
-
-NOT ( ISFILTERED('status'[Report Name]) || ISFILTERED(Search[SearchValue]) ),
-
-
-
-
-
-
-Status Title =
-SWITCH(TRUE(),
-    NOT ISFILTERED('status'[Report Name]), "🔍 Find your report",
-    [Match Count] = 0, "⚠ No report found",
-    [Match Count] > 1, "🔎 Several reports match",
-    "")
-Status Hint =
-SWITCH(TRUE(),
-    NOT ISFILTERED('status'[Report Name]), "Enter the report name above to see when its data was updated.",
-    [Match Count] = 0, "Check the spelling or contact the data team.",
-    [Match Count] > 1, "Type the full report name to see one report.",
-    "")
-Status Color =
-SWITCH(TRUE(),
-    NOT ISFILTERED('status'[Report Name]), "#2C6FB5",
+SWITCH ( TRUE (),
+    NOT ISFILTERED ( Search[SearchValue] ), "#2C6FB5",
     [Match Count] = 0, "#A32D2D",
     [Match Count] > 1, "#854F0B",
-    "#3B6D11")
-Status Background =
-SWITCH(TRUE(),
-    NOT ISFILTERED('status'[Report Name]), "#F3F8FD",
-    [Match Count] = 0, "#FCEBEB",
-    [Match Count] > 1, "#FAEEDA",
-    "#FFFFFF")
+    "#3B6D11"
+)
