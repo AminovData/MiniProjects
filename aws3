@@ -88,15 +88,11 @@ SWITCH(TRUE(),
 
 
 Search Match =
-VAR ReportUsed = ISFILTERED ( 'status'[Report Name] )
-VAR SearchUsed = ISFILTERED ( Search[SearchValue] )
-RETURN
-    IF (
-        SearchUsed,
-        INT ( NOT ISEMPTY ( Search ) ),
-        IF ( ReportUsed, 1, 0 )
-    )
-
+IF (
+    ISFILTERED ( Search[SearchValue] ),
+    INT ( NOT ISEMPTY ( Search ) ),
+    0
+)
 
 2. Match Count
 DAX
