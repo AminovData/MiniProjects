@@ -99,3 +99,233 @@ if __name__ == "__main__":
         os.environ["BUCKET"], os.environ["PREFIX"],
         os.environ["WORKSPACE_ID"], os.environ["LAKEHOUSE_ID"],
     )
+
+
+
+
+
+# Fabric pipeline: load Parquet batches into Lakehouse tables
+
+This pipeline loads one batch folder from the Lakehouse **Files** area into Delta tables. Each table folder becomes one table, and existing tables are overwritten.
+
+## Contents
+
+- [How it works](#how-it-works)
+- [Before you start](#before-you-start)
+- [A. Create the pipeline](#a-create-the-pipeline)
+- [B. Add the main activities](#b-add-the-main-activities)
+- [C. Copy activity inside the ForEach](#c-copy-activity-inside-the-foreach)
+- [D. Refresh the SQL endpoint](#d-refresh-the-sql-endpoint)
+- [E. Test the pipeline](#e-test-the-pipeline)
+- [Settings explained](#settings-explained)
+
+## How it works
+
+Expected folder structure in the Lakehouse:
+
+    Files/
+      landing/
+        2026-12-25_150336/        <- batch folder (UTC start time)
+          sales/                  <- folder name = table name
+            part1.parquet
+          customers/
+            part1.parquet
+          _MANIFEST.json
+          _SUCCESS                <- written last, batch is complete
+
+Order of the activities:
+
+    Set batch -> Get folders -> Only folders -> Each table -> Refresh endpoint
+                                                    |
+                                                    +-- Load table (Copy data)
+
+## Before you start
+
+> **Activity names:** type them exactly as written. The expressions refer to them.
+
+> **Dynamic content:** for every value that starts with `@`, click into the field, select **Add dynamic content**, paste the expression into the big text box and select **OK**.
+
+## A. Create the pipeline
+
+1. Open your workspace, select **+ New item**, search for `Pipeline` and select it.
+2. Enter the name `pl_load_batch` and select **Create**.
+3. Click an empty spot on the canvas. A pane opens at the bottom.
+4. Fill in these tabs:
+
+| Tab | Field | Value |
+|---|---|---|
+| **Parameters** > **+ New** | Name | `p_folder` |
+| | Type | `String` |
+| | Default value | *leave empty* |
+| **Variables** > **+ New** | Name | `batch_id` |
+| | Type | `String` |
+| | Default value | *leave empty* |
+| **Settings** | Concurrency | `1` |
+
+## B. Add the main activities
+
+Add each activity from the **Activities** tab. Connect it by dragging from the **green check mark** (On success) of the previous activity to the new one.
+
+### 1. Set variable
+
+| Tab | Field | Value |
+|---|---|---|
+| **General** | Name | `Set batch` |
+| **Settings** | Variable type | Pipeline variable |
+| | Name | `batch_id` |
+| | Value | *expression below* |
+
+**Value:**
+
+    @last(split(coalesce(pipeline()?.TriggerEvent?.FolderPath, pipeline().parameters.p_folder), '/'))
+
+> Takes the folder from the event. If the pipeline is started by hand, it uses `p_folder` instead.
+
+### 2. Get metadata
+
+Connect from: `Set batch`
+
+| Tab | Field | Value |
+|---|---|---|
+| **General** | Name | `Get folders` |
+| **Settings** | Connection | your Lakehouse |
+| | Root folder | Files |
+| | Directory (first box) | *expression below* |
+| | File name (second box) | *leave empty* |
+| | Field list > **+ New** | Child items |
+
+**Directory:**
+
+    @concat('landing/', variables('batch_id'))
+
+### 3. Filter
+
+Connect from: `Get folders`
+
+| Tab | Field | Value |
+|---|---|---|
+| **General** | Name | `Only folders` |
+| **Settings** | Items | *expression below* |
+| | Condition | *expression below* |
+
+**Items:**
+
+    @activity('Get folders').output.childItems
+
+**Condition:**
+
+    @equals(item().type, 'Folder')
+
+> Keeps only the table folders and removes `_MANIFEST.json` and `_SUCCESS` from the list.
+
+### 4. ForEach
+
+Connect from: `Only folders`
+
+| Tab | Field | Value |
+|---|---|---|
+| **General** | Name | `Each table` |
+| **Settings** | Sequential | *not ticked* |
+| | Batch count | `5` |
+| | Items | *expression below* |
+
+**Items:**
+
+    @activity('Only folders').output.value
+
+## C. Copy activity inside the ForEach
+
+1. Click the **pencil** on `Each table`. An empty canvas opens.
+2. Select **Activities** > **Copy data** and add it to the canvas, without the assistant.
+3. Fill in the tabs below.
+
+### General
+
+| Field | Value |
+|---|---|
+| Name | `Load table` |
+| Retry | `2` |
+| Retry interval (sec) | `30` |
+
+### Source
+
+| Field | Value |
+|---|---|
+| Connection | your Lakehouse |
+| Root folder | Files |
+| File path type | Wildcard file path |
+| Wildcard folder path (first box) | *expression below* |
+| Wildcard file name (second box) | `*.parquet` |
+| File format | Parquet |
+
+**Wildcard folder path:**
+
+    @concat('landing/', variables('batch_id'), '/', item().name)
+
+### Destination
+
+| Field | Value |
+|---|---|
+| Connection | the same Lakehouse |
+| Root folder | Tables |
+| Table | tick **Enter manually**, then use the expression below |
+| Schema (only if the box is shown) | `dbo` |
+| Table action | Overwrite (may be under **Advanced**) |
+
+**Table:**
+
+    @item().name
+
+### Mapping
+
+Leave this tab empty, so that new and removed columns are picked up on each load.
+
+When you are done, click `pl_load_batch` at the top left to return to the main canvas.
+
+## D. Refresh the SQL endpoint
+
+Connect from: `Each table`
+
+1. Select **Activities**, search for **Refresh SQL analytics endpoint** and add it.
+2. Fill in the tabs:
+
+| Tab | Field | Value |
+|---|---|---|
+| **General** | Name | `Refresh endpoint` |
+| **Settings** | Connection | your connection |
+| | Workspace | your workspace |
+| | SQL analytics endpoint | the one with the same name as your Lakehouse |
+
+> If you can't find this activity, skip this step for now. The tables load without it, but Power BI may show old data or columns for a while.
+
+## E. Test the pipeline
+
+1. In the Lakehouse, open **Files** > `landing` and copy the name of the newest folder that contains `_SUCCESS`.
+2. In the pipeline, select **Home** > **Save** > **Run**.
+3. Paste the folder name into `p_folder` and select **OK**.
+4. Wait in the **Output** tab until every activity shows **Succeeded**.
+5. In the Lakehouse, select **...** next to **Tables** > **Refresh**. The tables should be there.
+
+> **Never run the pipeline by hand with an empty `p_folder`.** It would read the whole `landing` folder and treat the batch folders as tables.
+
+| `p_folder` value | Result |
+|---|---|
+| `2026-12-25_150336` | Correct |
+| `landing/2026-12-25_150336/` | Wrong, the `/` at the end gives an empty name |
+| `"2026-12-25_150336"` | Wrong, no quotes |
+
+If an activity fails, open its error message in the **Output** tab.
+
+## Settings explained
+
+| Setting | Where | Meaning | Value |
+|---|---|---|---|
+| Concurrency | Pipeline > Settings | Pipeline runs at the same time | `1` |
+| Batch count | ForEach > Settings | Tables loaded at the same time | `5` for tests, later up to `25` |
+| Retry | Copy data > General | New attempts after an error | `2` |
+| Table action | Copy data > Destination | Replaces data and columns | Overwrite |
+
+> Concurrency stays at `1`, so that two batches never overwrite the same table at the same time.
+
+
+
