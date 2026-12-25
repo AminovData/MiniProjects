@@ -1,0 +1,101 @@
+
+import json
+import os
+from datetime import datetime, timezone
+
+import boto3
+from azure.identity import ClientSecretCredential
+from azure.storage.filedatalake import DataLakeServiceClient
+
+ONELAKE_URL = "https://onelake.dfs.fabric.microsoft.com"
+
+
+def get_lakehouse_client(workspace_id):
+    credential = ClientSecretCredential(
+        os.environ["TENANT_ID"], os.environ["CLIENT_ID"], os.environ["CLIENT_SECRET"]
+    )
+    service = DataLakeServiceClient(ONELAKE_URL, credential=credential)
+    return service.get_file_system_client(workspace_id)
+
+
+def list_parquet_files(s3, bucket, prefix):
+    files = []
+    pages = s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix)
+    for page in pages:
+        for item in page.get("Contents", []):
+            if not item["Key"].endswith(".parquet"):
+                continue
+            # first folder after the prefix is the table name
+            table_name, separator, file_name = item["Key"][len(prefix):].partition("/")
+            if not separator:
+                raise ValueError(f"file is not in a table folder: {item['Key']}")
+            files.append({
+                "key": item["Key"],
+                "size": item["Size"],
+                "table_name": table_name,
+                "file_name": file_name.replace("/", "__"),
+            })
+    return files
+
+
+def copy_file(s3, lakehouse, bucket, file, target_path):
+    source = s3.get_object(Bucket=bucket, Key=file["key"])
+    target = lakehouse.get_file_client(target_path)
+    target.upload_data(source["Body"], length=file["size"], overwrite=True)
+
+    copied_size = target.get_file_properties().size
+    if copied_size != file["size"]:
+        raise RuntimeError(f"{target_path}: size is {copied_size}, expected {file['size']}")
+
+
+def build_manifest(batch_id, files):
+    tables = {}
+    for file in files:
+        tables[file["table_name"]] = tables.get(file["table_name"], 0) + 1
+    return {
+        "batch_id": batch_id,
+        "tables": [{"name": name, "files": count} for name, count in tables.items()],
+    }
+
+
+def copy_folder(bucket, prefix, workspace_id, lakehouse_id):
+    s3 = boto3.client("s3")
+    lakehouse = get_lakehouse_client(workspace_id)
+
+    prefix = prefix.strip("/") + "/"
+    batch_id = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H%M%S")
+    batch_path = f"{lakehouse_id}/Files/landing/{batch_id}"
+
+    files = list_parquet_files(s3, bucket, prefix)
+    if not files:
+        raise ValueError(f"no parquet files in s3://{bucket}/{prefix}")
+
+    # any error stops here, so _SUCCESS is never written for a broken batch
+    for number, file in enumerate(files, start=1):
+        target_path = f"{batch_path}/{file['table_name']}/{file['file_name']}"
+        copy_file(s3, lakehouse, bucket, file, target_path)
+        print(f"{number}/{len(files)} copied: {file['table_name']}/{file['file_name']}")
+
+    manifest = json.dumps(build_manifest(batch_id, files), indent=2)
+    lakehouse.get_file_client(f"{batch_path}/_MANIFEST.json").upload_data(
+        manifest.encode("utf-8"), overwrite=True
+    )
+
+    # must stay the last upload, it starts the fabric pipeline
+    lakehouse.get_file_client(f"{batch_path}/_SUCCESS").upload_data(b"ok", overwrite=True)
+    print(f"batch {batch_id} finished")
+    return {"batch_id": batch_id, "files": len(files)}
+
+
+def lambda_handler(event, context):
+    return copy_folder(
+        event["bucket"], event["prefix"], event["workspace_id"], event["lakehouse_id"]
+    )
+
+
+if __name__ == "__main__":
+    # same code on a machine
+    copy_folder(
+        os.environ["BUCKET"], os.environ["PREFIX"],
+        os.environ["WORKSPACE_ID"], os.environ["LAKEHOUSE_ID"],
+    )
