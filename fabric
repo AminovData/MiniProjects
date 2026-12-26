@@ -10,7 +10,7 @@ WORKSPACE_ID = "<your workspace id>"
 # "pipeline"   creates or updates the pipeline
 # "activator"  creates or updates the trigger, the pipeline must exist
 # "export"     prints the definition of the pipeline
-ACTION = "pipeline" # "activator"
+ACTION = "pipeline"
 
 # lakehouse where aws puts all the files
 LANDING_WORKSPACE_ID = "<workspace id>"
@@ -36,7 +36,7 @@ TARGETS = {
 }
 
 # True: sales_orders, de_sales_orders    False: orders
-FULL_TABLE_NAME = True
+FULL_TABLE_NAME = False
 
 API_URL = "https://api.fabric.microsoft.com/v1"
 PIPELINE_NAME = "pl_load_batch"
@@ -240,6 +240,37 @@ def build_load_table():
     }
 
 
+def build_delete_files():
+    # runs only after the table is loaded, files of a failed table are kept
+    return {
+        "name": "Delete files",
+        "type": "Delete",
+        "dependsOn": after("Load table"),
+        "policy": {"timeout": "0.00:30:00", "retry": 2, "retryIntervalInSeconds": 30},
+        "typeProperties": {
+            "datasetSettings": {
+                "annotations": [],
+                "type": "Binary",
+                "linkedService": build_landing_lakehouse(),
+                "typeProperties": {
+                    "location": {
+                        "type": "LakehouseLocation",
+                        "folderPath": expression(
+                            f"@concat('{LANDING_FOLDER}/', variables('batch_id'), '/', item().name)"
+                        ),
+                    }
+                },
+            },
+            "enableLogging": False,
+            "storeSettings": {
+                "type": "LakehouseReadSettings",
+                "recursive": True,
+                "enablePartitionDiscovery": False,
+            },
+        },
+    }
+
+
 def build_save_error(name, message, depends_on):
     columns = {
         "error_time": "@utcNow()",
@@ -336,6 +367,7 @@ def build_has_ids():
             "expression": expression(f"@contains(pipeline().parameters.p_targets, {TARGET_KEY})"),
             "ifTrueActivities": [
                 build_load_table(),
+                build_delete_files(),
                 build_save_error("Save load error", load_error, load_failed),
                 build_fail("Load failed", load_error, "LOAD_FAILED", "Save load error"),
             ],
