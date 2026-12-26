@@ -456,6 +456,7 @@ def build_run_pipeline(pipeline_id):
             {"name": "parameterValue", "type": "complexArray", "values": [{
                 "kind": "EventFieldReference",
                 "type": "complexReference",
+                # activator adds ___ to the standard fields of an event
                 "arguments": [build_text("fieldName", "___subject")],
             }]},
         ],
@@ -475,7 +476,7 @@ def build_run_pipeline(pipeline_id):
     }
 
 
-def build_activator(tenant_id, pipeline_id):
+def build_activator(tenant_id, pipeline_id, should_run):
     event_steps = [build_step("SourceEventStep", [{
         "name": "SourceSelector",
         "kind": "SourceReference",
@@ -506,7 +507,7 @@ def build_activator(tenant_id, pipeline_id):
         build_source(tenant_id),
         build_view("batch finished", "Event", "SourceEvent", event_steps),
         build_view("run pipeline", "Rule", "EventTrigger", rule_steps,
-                   {"shouldRun": True, "shouldApplyRuleOnUpdate": False}),
+                   {"shouldRun": should_run, "shouldApplyRuleOnUpdate": False}),
         {
             "uniqueIdentifier": build_id("action"),
             "type": "fabricItemAction-v1",
@@ -594,6 +595,15 @@ def get_pipeline_id(session, pipelines_url):
     return pipeline_id
 
 
+def create_activator(session, activators_url, tenant_id, pipeline_id):
+    # a running rule keeps its old settings, so it is stopped first and then started
+    exists = find_item(session, activators_url, ACTIVATOR_NAME)
+    for should_run in ([False, True] if exists else [True]):
+        activator = build_activator(tenant_id, pipeline_id, should_run)
+        create_or_update(session, activators_url, ACTIVATOR_NAME, ACTIVATOR_FILE, activator)
+        print("rule is started" if should_run else "rule is stopped")
+
+
 def export_pipeline(session, pipelines_url):
     pipeline_id = get_pipeline_id(session, pipelines_url)
     result = call_api(session, "POST", f"{pipelines_url}/{pipeline_id}/getDefinition")
@@ -618,8 +628,7 @@ def main():
         )
     elif ACTION == "activator":
         pipeline_id = get_pipeline_id(session, pipelines_url)
-        activator = build_activator(get_tenant_id(token), pipeline_id)
-        create_or_update(session, activators_url, ACTIVATOR_NAME, ACTIVATOR_FILE, activator)
+        create_activator(session, activators_url, get_tenant_id(token), pipeline_id)
     elif ACTION == "export":
         export_pipeline(session, pipelines_url)
     else:
