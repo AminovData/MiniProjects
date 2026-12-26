@@ -12,18 +12,18 @@ transformed/<department>/<table>/*.parquet
 transformed/pdc/<country>/<department>/<table>/*.parquet
   -> Files/landing/<batch_id>/pdc__<country>__<department>__<table>/*.parquet
 """
+import io
 import json
 import os
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
 import boto3
+import urllib3
 from botocore.config import Config
 
 LOGIN_URL = "https://login.microsoftonline.com"
@@ -32,33 +32,46 @@ ROOT_FOLDER = "transformed"
 PDC_FOLDER = "pdc"
 FILES_IN_PARALLEL = 8  # more is not always faster, too many cause timeouts
 CHUNK_SIZE = 16 * 1024 * 1024  # keeps the memory small with several files at once
-TRIES_PER_FILE = 4
-TRIES_PER_REQUEST = 3
-REQUEST_TIMEOUT = 120  # seconds without any progress
+TRIES_PER_FILE = 2
+TRIES_PER_REQUEST = 2
 STOP_SECONDS = 60  # starts no new file when less time is left
 TOKEN = {"value": None, "end": 0}
+# keeps the connections open and uses them again for the next request
+HTTP = urllib3.PoolManager(
+    maxsize=FILES_IN_PARALLEL + 2,
+    timeout=urllib3.Timeout(connect=30, read=300),
+    retries=False,
+)
 
 
 def send_request(method, url, headers, data=None):
     """returns the headers and the content of the answer"""
+    if data is not None:
+        headers = {**headers, "Content-Length": str(len(data))}
     for attempt in range(1, TRIES_PER_REQUEST + 1):
-        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        wait = min(5 * 2 ** (attempt - 1), 60)  # 5, 10, 20, 40 seconds
         try:
-            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
-                return response.headers, response.read()
-        except urllib.error.HTTPError as error:
-            text = error.read().decode("utf-8", "replace")[:500]
-            if error.code == 404:
-                raise FileNotFoundError(url) from None
-            # 429 and 5xx mean that fabric is busy
-            if attempt == TRIES_PER_REQUEST or (error.code != 429 and error.code < 500):
-                raise RuntimeError(f"{method} {url}: {error.code} {text}") from None
-            wait = error.headers.get("Retry-After", "")
-            time.sleep(min(int(wait), 60) if wait.isdigit() else 5 * attempt)
-        except OSError as error:  # timeouts and lost connections
-            if attempt == TRIES_PER_REQUEST:
-                raise RuntimeError(f"{method} {url}: {type(error).__name__}: {error}") from error
-            time.sleep(5 * attempt)
+            # as a stream the timeout counts for each small part, not for the whole data
+            body = io.BytesIO(data) if data else None
+            response = HTTP.request(method, url, body=body, headers=headers)
+        except urllib3.exceptions.HTTPError as error:  # timeouts and lost connections
+            problem = f"{type(error).__name__}: {error}"
+        else:
+            if response.status < 300:
+                return response.headers, response.data
+            if response.status == 404:
+                raise FileNotFoundError(url)
+            problem = f"{response.status} {response.data.decode('utf-8', 'replace')[:500]}"
+            # 429 and 5xx mean that fabric is busy, everything else does not get better
+            if response.status != 429 and response.status < 500:
+                raise RuntimeError(f"{method} {url}: {problem}")
+            retry_after = response.headers.get("Retry-After", "")
+            if retry_after.isdigit():
+                wait = min(int(retry_after), 60)
+        if attempt == TRIES_PER_REQUEST:
+            raise RuntimeError(f"{method} {url}: {problem}")
+        print(f"try {attempt} failed, next try in {wait} seconds: {problem[:200]}")
+        time.sleep(wait)
 
 
 def get_token():
@@ -71,7 +84,8 @@ def get_token():
             "scope": "https://storage.azure.com/.default",
         }).encode("ascii")
         url = f"{LOGIN_URL}/{os.environ['TENANT_ID']}/oauth2/v2.0/token"
-        _, content = send_request("POST", url, {}, data)
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        _, content = send_request("POST", url, headers, data)
         answer = json.loads(content)
         TOKEN["value"] = answer["access_token"]
         TOKEN["end"] = time.time() + int(answer["expires_in"]) - 300
