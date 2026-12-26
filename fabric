@@ -10,7 +10,7 @@ WORKSPACE_ID = "<your workspace id>"
 # "pipeline"   creates or updates the pipeline
 # "activator"  creates or updates the trigger, the pipeline must exist
 # "export"     prints the definition of the pipeline
-ACTION = "pipeline"
+ACTION = "pipeline" # "activator"
 
 # lakehouse where aws puts all the files
 LANDING_WORKSPACE_ID = "<workspace id>"
