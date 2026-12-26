@@ -456,7 +456,7 @@ def build_run_pipeline(pipeline_id):
             {"name": "parameterValue", "type": "complexArray", "values": [{
                 "kind": "EventFieldReference",
                 "type": "complexReference",
-                "arguments": [build_text("fieldName", "subject")],
+                "arguments": [build_text("fieldName", "___subject")],
             }]},
         ],
     }
