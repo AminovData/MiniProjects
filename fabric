@@ -7,8 +7,10 @@ import requests
 
 # workspace where the pipeline is created
 WORKSPACE_ID = "<your workspace id>"
-# "create" builds or updates the pipeline, "export" prints its definition
-ACTION = "create"
+# "pipeline"   creates or updates the pipeline
+# "activator"  creates or updates the trigger, the pipeline must exist
+# "export"     prints the definition of the pipeline
+ACTION = "pipeline"
 
 # lakehouse where aws puts all the files
 LANDING_WORKSPACE_ID = "<workspace id>"
@@ -39,7 +41,11 @@ FULL_TABLE_NAME = True
 API_URL = "https://api.fabric.microsoft.com/v1"
 PIPELINE_NAME = "pl_load_batch"
 PIPELINE_FILE = "pipeline-content.json"
+ACTIVATOR_NAME = "act_load_batch"
+ACTIVATOR_FILE = "ReflexEntities.json"
 LANDING_FOLDER = "landing"
+# table in the landing lakehouse, one row for each failed table
+ERROR_TABLE = "load_errors"
 TABLES_IN_PARALLEL = 5
 
 
@@ -117,8 +123,10 @@ def build_set_batch():
         "typeProperties": {
             "variableName": "batch_id",
             "value": expression(
-                "@last(split(coalesce(pipeline()?.TriggerEvent?.FolderPath, "
-                "pipeline().parameters.p_folder), '/'))"
+                # accepts the batch name or the full path of _SUCCESS
+                "@last(split(replace(if(empty(pipeline().parameters.p_folder), "
+                "coalesce(pipeline()?.TriggerEvent?.FolderPath, ''), "
+                "pipeline().parameters.p_folder), '/_SUCCESS', ''), '/'))"
             ),
         },
     }
@@ -232,6 +240,113 @@ def build_load_table():
     }
 
 
+def build_save_error(name, message, depends_on):
+    columns = {
+        "error_time": "@utcNow()",
+        "batch_id": "@variables('batch_id')",
+        "s3_folder": "@replace(item().name, '__', '/')",
+        "table_name": build_table_name(),
+        "error_message": f"@{message}",
+        "run_id": "@pipeline().RunId",
+    }
+    return {
+        "name": name,
+        "type": "Copy",
+        "dependsOn": depends_on,
+        "policy": {"timeout": "0.00:10:00", "retry": 3, "retryIntervalInSeconds": 30},
+        "typeProperties": {
+            # _SUCCESS has one line, so exactly one row is written
+            "source": {
+                "type": "DelimitedTextSource",
+                "additionalColumns": [
+                    {"name": column, "value": expression(value)}
+                    for column, value in columns.items()
+                ],
+                "storeSettings": {"type": "LakehouseReadSettings", "recursive": False},
+                "formatSettings": {"type": "DelimitedTextReadSettings"},
+                "datasetSettings": {
+                    "annotations": [],
+                    "type": "DelimitedText",
+                    "linkedService": build_landing_lakehouse(),
+                    "typeProperties": {
+                        "location": {
+                            "type": "LakehouseLocation",
+                            "folderPath": expression(
+                                f"@concat('{LANDING_FOLDER}/', variables('batch_id'))"
+                            ),
+                            "fileName": "_SUCCESS",
+                        },
+                        "columnDelimiter": ",",
+                        "firstRowAsHeader": False,
+                    },
+                    "schema": [],
+                },
+            },
+            "sink": {
+                "type": "LakehouseTableSink",
+                "tableActionOption": "Append",
+                "partitionOption": "None",
+                "datasetSettings": {
+                    "annotations": [],
+                    "type": "LakehouseTable",
+                    "linkedService": build_lakehouse(
+                        "error_lakehouse", LANDING_WORKSPACE_ID, LANDING_LAKEHOUSE_ID, "Tables"
+                    ),
+                    "typeProperties": {"table": ERROR_TABLE},
+                    "schema": [],
+                },
+            },
+            "enableStaging": False,
+            "translator": {
+                "type": "TabularTranslator",
+                "mappings": [
+                    {"source": {"name": column, "type": "String"},
+                     "sink": {"name": column, "type": "String"}}
+                    for column in columns
+                ],
+            },
+        },
+    }
+
+
+def build_fail(name, message, error_code, previous_activity):
+    # without this the run would look successful after the error is saved
+    return {
+        "name": name,
+        "type": "Fail",
+        "dependsOn": after(previous_activity),
+        "typeProperties": {
+            "message": expression(f"@concat(item().name, ': ', {message})"),
+            "errorCode": error_code,
+        },
+    }
+
+
+def build_has_ids():
+    load_error = "coalesce(activity('Load table')?.error?.message, 'unknown error')"
+    # long texts are cut
+    load_error = f"substring({load_error}, 0, min(length({load_error}), 2000))"
+    no_ids = "'no ids in TARGETS for this folder'"
+    load_failed = [{"activity": "Load table", "dependencyConditions": ["Failed"]}]
+    return {
+        "name": "Has ids",
+        "type": "IfCondition",
+        "dependsOn": [],
+        "typeProperties": {
+            "expression": expression(f"@contains(pipeline().parameters.p_targets, {TARGET_KEY})"),
+            "ifTrueActivities": [
+                build_load_table(),
+                build_save_error("Save load error", load_error, load_failed),
+                build_fail("Load failed", load_error, "LOAD_FAILED", "Save load error"),
+            ],
+            "ifFalseActivities": [
+                build_save_error("Save missing ids", no_ids, []),
+                build_fail("Ids missing", no_ids, "NO_IDS", "Save missing ids"),
+            ],
+        },
+    }
+
+
 def build_each_table():
     return {
         "name": "Each table",
@@ -241,7 +356,7 @@ def build_each_table():
             "items": expression("@activity('Only folders').output.value"),
             "isSequential": False,
             "batchCount": TABLES_IN_PARALLEL,
-            "activities": [build_load_table()],
+            "activities": [build_has_ids()],
         },
     }
 
@@ -266,11 +381,161 @@ def build_pipeline():
     }
 
 
+# ---------- activator definition ----------
+
+def build_id(name):
+    # same settings give the same id, a new landing lakehouse gives new ids
+    text = f"{LANDING_WORKSPACE_ID}/{LANDING_LAKEHOUSE_ID}/{LANDING_FOLDER}/{name}"
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, text))
+
+
+def build_text(name, value):
+    return {"name": name, "type": "string", "value": value}
+
+
+def build_step(name, rows):
+    return {"name": name, "id": build_id(name), "rows": rows}
+
+
+def build_view(name, view_type, template, steps, settings=None):
+    # fabric expects the template as text inside the json
+    definition = {
+        "type": view_type,
+        "instance": json.dumps(
+            {"templateId": template, "templateVersion": "1.2.4", "steps": steps}
+        ),
+    }
+    if settings:
+        definition["settings"] = settings
+    return {
+        "uniqueIdentifier": build_id(name),
+        "type": "timeSeriesView-v1",
+        "payload": {
+            "name": name,
+            "parentContainer": {"targetUniqueIdentifier": build_id("container")},
+            "definition": definition,
+        },
+    }
+
+
+def build_source(tenant_id):
+    return {
+        "uniqueIdentifier": build_id("source"),
+        "type": "realTimeHubSource-v1",
+        "payload": {
+            "name": "landing files",
+            "connection": {
+                "scope": "Artifact",
+                "tenantId": tenant_id,
+                "workspaceId": LANDING_WORKSPACE_ID,
+                "artifactId": LANDING_LAKEHOUSE_ID,
+                "eventGroupType": "Microsoft.Fabric.OneLakeEvents",
+            },
+            "filterSettings": {
+                "eventTypes": [{"name": "Microsoft.Fabric.OneLake.FileCreated"}],
+                # both must match, so parquet files never start the pipeline
+                "filters": [
+                    {"operatorType": "StringContains", "key": "subject",
+                     "values": [f"/{LANDING_FOLDER}/"]},
+                    {"operatorType": "StringEndsWith", "key": "subject",
+                     "values": ["/_SUCCESS"]},
+                ],
+            },
+            "parentContainer": {"targetUniqueIdentifier": build_id("container")},
+        },
+    }
+
+
+def build_run_pipeline(pipeline_id):
+    folder_parameter = {
+        "kind": "FabricItemParameter",
+        "type": "complex",
+        "arguments": [
+            build_text("parameterName", "p_folder"),
+            build_text("parameterType", "String"),
+            {"name": "parameterValue", "type": "complexArray", "values": [{
+                "kind": "EventFieldReference",
+                "type": "complexReference",
+                "arguments": [build_text("fieldName", "subject")],
+            }]},
+        ],
+    }
+    return {
+        "name": "FabricItemBinding",
+        "kind": "FabricItemInvocation",
+        "arguments": [
+            build_text("workspaceId", WORKSPACE_ID),
+            build_text("itemId", pipeline_id),
+            build_text("itemType", "Pipeline"),
+            build_text("jobType", "Pipeline"),
+            build_text("fabricJobConnectionDocumentId", build_id("action")),
+            {"name": "additionalInformation", "type": "array", "values": []},
+            {"name": "parameters", "type": "array", "values": [folder_parameter]},
+        ],
+    }
+
+
+def build_activator(tenant_id, pipeline_id):
+    event_steps = [build_step("SourceEventStep", [{
+        "name": "SourceSelector",
+        "kind": "SourceReference",
+        "arguments": [build_text("entityId", build_id("source"))],
+    }])]
+    rule_steps = [
+        build_step("FieldsDefaultsStep", [{
+            "name": "EventSelector",
+            "kind": "Event",
+            "arguments": [{
+                "name": "event",
+                "type": "complex",
+                "kind": "EventReference",
+                "arguments": [build_text("entityId", build_id("batch finished"))],
+            }],
+        }]),
+        build_step("EventDetectStep", [
+            {"name": "OnEveryValue", "kind": "OnEveryValue", "arguments": []}
+        ]),
+        build_step("ActStep", [build_run_pipeline(pipeline_id)]),
+    ]
+    return [
+        {
+            "uniqueIdentifier": build_id("container"),
+            "type": "container-v1",
+            "payload": {"name": "load batch", "type": "rthSubscriptions"},
+        },
+        build_source(tenant_id),
+        build_view("batch finished", "Event", "SourceEvent", event_steps),
+        build_view("run pipeline", "Rule", "EventTrigger", rule_steps,
+                   {"shouldRun": True, "shouldApplyRuleOnUpdate": False}),
+        {
+            "uniqueIdentifier": build_id("action"),
+            "type": "fabricItemAction-v1",
+            "payload": {
+                "name": PIPELINE_NAME,
+                "fabricItem": {
+                    "itemId": pipeline_id,
+                    "workspaceId": WORKSPACE_ID,
+                    "itemType": "Pipeline",
+                },
+                "jobType": "Pipeline",
+                "parentContainer": {"targetUniqueIdentifier": build_id("container")},
+            },
+        },
+    ]
+
+
 # ---------- fabric api ----------
 
 def get_token():
     # uses the account that runs the notebook
     return notebookutils.credentials.getToken("pbi")
+
+
+def get_tenant_id(token):
+    # the middle part of the token contains the tenant id
+    content = token.split(".")[1]
+    content += "=" * (-len(content) % 4)
+    return json.loads(base64.urlsafe_b64decode(content))["tid"]
 
 
 def call_api(session, method, url, body=None):
@@ -294,59 +559,71 @@ def call_api(session, method, url, body=None):
             return result.json() if result.ok and result.content else {}
 
 
-def find_pipeline(session, pipelines_url):
-    url = pipelines_url
+def find_item(session, items_url, item_name):
+    url = items_url
     while url:
         page = call_api(session, "GET", url)
-        for pipeline in page.get("value", []):
-            if pipeline["displayName"] == PIPELINE_NAME:
-                return pipeline["id"]
+        for item in page.get("value", []):
+            if item["displayName"] == item_name:
+                return item["id"]
         url = page.get("continuationUri")
     return None
 
 
-def create_or_update(session, pipelines_url):
-    content = json.dumps(build_pipeline()).encode("utf-8")
-    definition = {"parts": [{
-        "path": PIPELINE_FILE,
-        "payload": base64.b64encode(content).decode("ascii"),
-        "payloadType": "InlineBase64",
-    }]}
+def create_or_update(session, items_url, item_name, file_name, content):
+    payload = base64.b64encode(json.dumps(content).encode("utf-8")).decode("ascii")
+    definition = {"parts": [
+        {"path": file_name, "payload": payload, "payloadType": "InlineBase64"}
+    ]}
 
-    pipeline_id = find_pipeline(session, pipelines_url)
-    if pipeline_id:
-        call_api(session, "POST", f"{pipelines_url}/{pipeline_id}/updateDefinition",
+    item_id = find_item(session, items_url, item_name)
+    if item_id:
+        call_api(session, "POST", f"{items_url}/{item_id}/updateDefinition",
                  {"definition": definition})
-        print(f"updated {PIPELINE_NAME}")
+        print(f"updated {item_name}")
     else:
-        call_api(session, "POST", pipelines_url,
-                 {"displayName": PIPELINE_NAME, "definition": definition})
-        print(f"created {PIPELINE_NAME}")
+        call_api(session, "POST", items_url,
+                 {"displayName": item_name, "definition": definition})
+        print(f"created {item_name}")
 
 
-def export_definition(session, pipelines_url):
-    pipeline_id = find_pipeline(session, pipelines_url)
+def get_pipeline_id(session, pipelines_url):
+    pipeline_id = find_item(session, pipelines_url, PIPELINE_NAME)
     if not pipeline_id:
-        raise RuntimeError(f"{PIPELINE_NAME} not found")
+        raise RuntimeError(f"{PIPELINE_NAME} not found, create the pipeline first")
+    return pipeline_id
+
+
+def export_pipeline(session, pipelines_url):
+    pipeline_id = get_pipeline_id(session, pipelines_url)
     result = call_api(session, "POST", f"{pipelines_url}/{pipeline_id}/getDefinition")
     for part in result["definition"]["parts"]:
         if part["path"] == PIPELINE_FILE:
-            content = json.loads(base64.b64decode(part["payload"]))
-            print(json.dumps(content, indent=2))
+            print(json.dumps(json.loads(base64.b64decode(part["payload"])), indent=2))
 
 
 def main():
     for value in (WORKSPACE_ID, LANDING_WORKSPACE_ID, LANDING_LAKEHOUSE_ID):
         uuid.UUID(value)  # stops here if an id is missing
 
+    token = get_token()
     session = requests.Session()
-    session.headers["Authorization"] = f"Bearer {get_token()}"
+    session.headers["Authorization"] = f"Bearer {token}"
     pipelines_url = f"{API_URL}/workspaces/{WORKSPACE_ID}/dataPipelines"
+    activators_url = f"{API_URL}/workspaces/{WORKSPACE_ID}/reflexes"
 
-    if ACTION == "export":
-        export_definition(session, pipelines_url)
+    if ACTION == "pipeline":
+        create_or_update(
+            session, pipelines_url, PIPELINE_NAME, PIPELINE_FILE, build_pipeline()
+        )
+    elif ACTION == "activator":
+        pipeline_id = get_pipeline_id(session, pipelines_url)
+        activator = build_activator(get_tenant_id(token), pipeline_id)
+        create_or_update(session, activators_url, ACTIVATOR_NAME, ACTIVATOR_FILE, activator)
+    elif ACTION == "export":
+        export_pipeline(session, pipelines_url)
     else:
-        create_or_update(session, pipelines_url)
+        raise ValueError(f"unknown ACTION: {ACTION}")
 
 
 main()
