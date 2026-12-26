@@ -22,7 +22,6 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from threading import Lock
 
 import boto3
 from botocore.config import Config
@@ -37,6 +36,7 @@ TRIES_PER_FILE = 4
 TRIES_PER_REQUEST = 3
 REQUEST_TIMEOUT = 120  # seconds without any progress
 STOP_SECONDS = 60  # starts no new file when less time is left
+TOKEN = {"value": None, "end": 0}
 
 
 def send_request(method, url, headers, data=None):
@@ -61,80 +61,70 @@ def send_request(method, url, headers, data=None):
             time.sleep(5 * attempt)
 
 
-class Lakehouse:
-    """reads and writes files of one fabric workspace through onelake"""
+def get_token():
+    # a token is valid for about one hour, so it is used again until then
+    if time.time() > TOKEN["end"]:
+        data = urllib.parse.urlencode({
+            "grant_type": "client_credentials",
+            "client_id": os.environ["CLIENT_ID"],
+            "client_secret": os.environ["CLIENT_SECRET"],
+            "scope": "https://storage.azure.com/.default",
+        }).encode("ascii")
+        url = f"{LOGIN_URL}/{os.environ['TENANT_ID']}/oauth2/v2.0/token"
+        _, content = send_request("POST", url, {}, data)
+        answer = json.loads(content)
+        TOKEN["value"] = answer["access_token"]
+        TOKEN["end"] = time.time() + int(answer["expires_in"]) - 300
+    return TOKEN["value"]
 
-    def __init__(self, workspace_id):
-        self.workspace_url = f"{ONELAKE_URL}/{workspace_id}"
-        self.token = None
-        self.token_end = 0
-        self.lock = Lock()
 
-    def get_token(self):
-        with self.lock:
-            if time.time() > self.token_end:
-                data = urllib.parse.urlencode({
-                    "grant_type": "client_credentials",
-                    "client_id": os.environ["CLIENT_ID"],
-                    "client_secret": os.environ["CLIENT_SECRET"],
-                    "scope": "https://storage.azure.com/.default",
-                }).encode("ascii")
-                url = f"{LOGIN_URL}/{os.environ['TENANT_ID']}/oauth2/v2.0/token"
-                _, content = send_request("POST", url, {}, data)
-                answer = json.loads(content)
-                self.token = answer["access_token"]
-                self.token_end = time.time() + int(answer["expires_in"]) - 300
-            return self.token
+def call_onelake(method, path, parameters=None, data=None):
+    url = f"{ONELAKE_URL}/{urllib.parse.quote(path)}"
+    if parameters:
+        url += "?" + urllib.parse.urlencode(parameters)
+    headers = {
+        "Authorization": f"Bearer {get_token()}",
+        "x-ms-version": "2021-06-08",
+        "Content-Type": "application/octet-stream",
+    }
+    return send_request(method, url, headers, data)
 
-    def send(self, method, path="", parameters=None, data=None):
-        url = self.workspace_url
-        if path:
-            url += "/" + urllib.parse.quote(path)
-        if parameters:
-            url += "?" + urllib.parse.urlencode(parameters)
-        headers = {
-            "Authorization": f"Bearer {self.get_token()}",
-            "x-ms-version": "2021-06-08",
-            "Content-Type": "application/octet-stream",
-        }
-        return send_request(method, url, headers, data)
 
-    def upload(self, path, chunks):
-        # onelake shows the content only after the flush at the end
-        self.send("PUT", path, {"resource": "file"}, b"")
-        position = 0
-        for chunk in chunks:
-            self.send("PATCH", path, {"action": "append", "position": position}, chunk)
-            position += len(chunk)
-        self.send("PATCH", path, {"action": "flush", "position": position, "close": "true"}, b"")
+def upload(path, chunks):
+    # onelake shows the content only after the flush at the end
+    call_onelake("PUT", path, {"resource": "file"}, b"")
+    position = 0
+    for chunk in chunks:
+        call_onelake("PATCH", path, {"action": "append", "position": position}, chunk)
+        position += len(chunk)
+    call_onelake("PATCH", path, {"action": "flush", "position": position, "close": "true"}, b"")
 
-    def get_info(self, path):
-        """returns size and time of the last change, or None if the file does not exist"""
+
+def get_info(path):
+    """returns size and time of the last change, or None if the file does not exist"""
+    try:
+        headers, _ = call_onelake("HEAD", path)
+    except FileNotFoundError:
+        return None
+    return int(headers["Content-Length"]), parsedate_to_datetime(headers["Last-Modified"])
+
+
+def list_paths(folder, recursive):
+    workspace_id, _, directory = folder.partition("/")
+    parameters = {
+        "resource": "filesystem", "directory": directory, "recursive": str(recursive).lower()
+    }
+    paths = []
+    while True:
         try:
-            headers, _ = self.send("HEAD", path)
+            headers, content = call_onelake("GET", workspace_id, parameters)
         except FileNotFoundError:
-            return None
-        return int(headers["Content-Length"]), parsedate_to_datetime(headers["Last-Modified"])
-
-    def list_paths(self, folder, recursive):
-        parameters = {
-            "resource": "filesystem", "directory": folder, "recursive": str(recursive).lower()
-        }
-        paths = []
-        while True:
-            try:
-                headers, content = self.send("GET", parameters=parameters)
-            except FileNotFoundError:
-                return []
-            paths += [item["name"] for item in json.loads(content).get("paths", [])]
-            # long lists come in several pages
-            next_page = headers.get("x-ms-continuation")
-            if not next_page:
-                return paths
-            parameters["continuation"] = next_page
-
-    def delete(self, path):
-        self.send("DELETE", path)
+            return []
+        paths += [item["name"] for item in json.loads(content).get("paths", [])]
+        # long lists come in several pages
+        if not headers.get("x-ms-continuation"):
+            return paths
+        parameters["continuation"] = headers["x-ms-continuation"]
 
 
 def split_key(key):
@@ -173,8 +163,8 @@ def list_parquet_files(s3, bucket, prefix):
     return files
 
 
-def is_copied(lakehouse, path, file):
-    info = lakehouse.get_info(path)
+def is_copied(path, file):
+    info = get_info(path)
     if info is None:
         return False
     size, changed = info
@@ -182,21 +172,21 @@ def is_copied(lakehouse, path, file):
     return size == file["size"] and changed > file["changed"]
 
 
-def upload_file(s3, lakehouse, bucket, file, target_path):
+def upload_file(s3, bucket, file, target_path):
     source = s3.get_object(Bucket=bucket, Key=file["key"])["Body"]
-    lakehouse.upload(target_path, iter(lambda: source.read(CHUNK_SIZE), b""))
-    copied_size, _ = lakehouse.get_info(target_path)
+    upload(target_path, iter(lambda: source.read(CHUNK_SIZE), b""))
+    copied_size, _ = get_info(target_path)
     if copied_size != file["size"]:
         raise RuntimeError(f"size is {copied_size}, expected {file['size']}")
 
 
-def copy_file(s3, lakehouse, bucket, file, target_path, get_seconds_left):
+def copy_file(s3, bucket, file, target_path, get_seconds_left):
     for attempt in range(1, TRIES_PER_FILE + 1):
         if get_seconds_left() < STOP_SECONDS:
             raise TimeoutError("time is over")
         try:
-            if not is_copied(lakehouse, target_path, file):
-                upload_file(s3, lakehouse, bucket, file, target_path)
+            if not is_copied(target_path, file):
+                upload_file(s3, bucket, file, target_path)
             return
         except Exception as error:
             print(f"try {attempt} failed: {file['key']}: {type(error).__name__}: {error}")
@@ -205,9 +195,9 @@ def copy_file(s3, lakehouse, bucket, file, target_path, get_seconds_left):
             time.sleep(5 * attempt)
 
 
-def write_json(lakehouse, path, content):
+def write_json(path, content):
     data = json.dumps(content, indent=2, default=str).encode("utf-8")
-    lakehouse.upload(path, [data])
+    upload(path, [data])
 
 
 def build_overview(files):
@@ -230,11 +220,11 @@ def build_overview(files):
     }
 
 
-def copy_files(s3, lakehouse, bucket, files, batch_path, get_seconds_left):
+def copy_files(s3, bucket, files, batch_path, get_seconds_left):
     with ThreadPoolExecutor(FILES_IN_PARALLEL) as executor:
         copies = [
             executor.submit(
-                copy_file, s3, lakehouse, bucket, file,
+                copy_file, s3, bucket, file,
                 f"{batch_path}/{file['table_name']}/{file['file_name']}", get_seconds_left,
             )
             for file in files
@@ -247,27 +237,27 @@ def copy_files(s3, lakehouse, bucket, files, batch_path, get_seconds_left):
         except BaseException as error:
             print(f"stopped: {type(error).__name__}: {error}")
             executor.shutdown(wait=False, cancel_futures=True)
-            write_json(lakehouse, f"{batch_path}/_ERROR.json", {
+            write_json(f"{batch_path}/_ERROR.json", {
                 "error": f"{type(error).__name__}: {error}",
                 "copied": f"{max(number - 1, 0)} of {len(files)} files",
             })
             raise
 
 
-def delete_old_files(lakehouse, batch_path, files):
+def delete_old_files(batch_path, files):
     # if s3 changed between two tries, files that are gone in s3 must not be loaded
     expected = {(file["table_name"], file["file_name"]) for file in files}
-    for path in lakehouse.list_paths(batch_path, recursive=True):
+    for path in list_paths(batch_path, recursive=True):
         folder_name, file_name = path.split("/")[-2:]
-        is_old = path.endswith(".parquet") and (folder_name, file_name) not in expected
-        if is_old or file_name == "_ERROR.json":
-            lakehouse.delete(f"{batch_path}/{folder_name}/{file_name}" if is_old
-                             else f"{batch_path}/_ERROR.json")
+        if file_name == "_ERROR.json":
+            call_onelake("DELETE", f"{batch_path}/{file_name}")
+        elif file_name.endswith(".parquet") and (folder_name, file_name) not in expected:
+            call_onelake("DELETE", f"{batch_path}/{folder_name}/{file_name}")
 
 
-def find_batch_id(lakehouse, landing_path, run_id):
+def find_batch_id(landing_path, run_id):
     """a new try of the same lambda call continues in the same folder"""
-    for path in lakehouse.list_paths(landing_path, recursive=False):
+    for path in list_paths(landing_path, recursive=False):
         if path.endswith(f"_{run_id}"):
             return path.split("/")[-1]
     start_time = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H%M%S")
@@ -302,30 +292,29 @@ def copy_folders(bucket, prefixes, workspace_id, lakehouse_id, run_id, get_secon
         max_pool_connections=FILES_IN_PARALLEL + 2, connect_timeout=60, read_timeout=300,
         retries={"max_attempts": 10, "mode": "standard"},
     ))
-    lakehouse = Lakehouse(workspace_id)
 
     files = list_requested_files(s3, bucket, prefixes)
     if not files:
         raise ValueError("prefixes is empty")
 
-    landing_path = f"{lakehouse_id}/Files/landing"
+    landing_path = f"{workspace_id}/{lakehouse_id}/Files/landing"
     given_batch = bool(batch_id)
-    batch_id = batch_id or find_batch_id(lakehouse, landing_path, run_id)
+    batch_id = batch_id or find_batch_id(landing_path, run_id)
     batch_path = f"{landing_path}/{batch_id}"
     print(f"batch_id: {batch_id}, files: {len(files)}")
 
-    is_new = not given_batch and lakehouse.get_info(f"{batch_path}/_STARTED.json") is None
-    write_json(lakehouse, f"{batch_path}/_STARTED.json", build_overview(files))
+    is_new = not given_batch and get_info(f"{batch_path}/_STARTED.json") is None
+    write_json(f"{batch_path}/_STARTED.json", build_overview(files))
 
     # any error stops here, so _SUCCESS is never written for a broken batch
-    copy_files(s3, lakehouse, bucket, files, batch_path, get_seconds_left)
+    copy_files(s3, bucket, files, batch_path, get_seconds_left)
     if not is_new:
-        delete_old_files(lakehouse, batch_path, files)
+        delete_old_files(batch_path, files)
 
-    write_json(lakehouse, f"{batch_path}/_MANIFEST.json", build_manifest(batch_id, files))
+    write_json(f"{batch_path}/_MANIFEST.json", build_manifest(batch_id, files))
 
     # must stay the last upload, it starts the fabric pipeline
-    lakehouse.upload(f"{batch_path}/_SUCCESS", [b"ok"])
+    upload(f"{batch_path}/_SUCCESS", [b"ok"])
     print(f"batch {batch_id} finished")
     return {"batch_id": batch_id, "files": len(files)}
 
