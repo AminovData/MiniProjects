@@ -1,6 +1,7 @@
 import base64
 import json
 import time
+import uuid
 
 import requests
 
@@ -8,6 +9,32 @@ import requests
 WORKSPACE_ID = "<your workspace id>"
 # "create" builds or updates the pipeline, "export" prints its definition
 ACTION = "create"
+
+# lakehouse where aws puts all the files
+LANDING_WORKSPACE_ID = "<workspace id>"
+LANDING_LAKEHOUSE_ID = "<lakehouse id>"
+
+# s3 folder: (workspace id, lakehouse id) where its tables are created
+# the same ids can be used in several lines, lines with "" are left out
+TARGETS = {
+    "planning":  ("", ""),
+    "sales":     ("", ""),
+    "di":        ("", ""),
+    "accessory": ("", ""),
+    "pricing":   ("", ""),
+    "inventory": ("", ""),
+    "logistics": ("", ""),
+    "pdc_it":    ("", ""),
+    "pdc_de":    ("", ""),
+    "pdc_se":    ("", ""),
+    "pdc_es":    ("", ""),
+    "pdc_be":    ("", ""),
+    "pdc_hu":    ("", ""),
+    "pdc_uk":    ("", ""),
+}
+
+# True: sales_orders, de_sales_orders    False: orders
+FULL_TABLE_NAME = True
 
 API_URL = "https://api.fabric.microsoft.com/v1"
 PIPELINE_NAME = "pl_load_batch"
@@ -26,20 +53,60 @@ def after(activity_name):
     return [{"activity": activity_name, "dependencyConditions": ["Succeeded"]}]
 
 
-def build_lakehouse(root_folder):
-    # the target lakehouse comes from the pipeline parameters
+# aws names the folders sales__orders or pdc__de__sales__orders
+TARGET_KEY = (
+    "if(startswith(item().name, 'pdc__'), "
+    "concat('pdc_', split(item().name, '__')[1]), "
+    "split(item().name, '__')[0])"
+)
+TARGET = f"pipeline().parameters.p_targets[{TARGET_KEY}]"
+
+
+def build_targets():
+    targets = {}
+    for folder, ids in TARGETS.items():
+        if ids == ("", ""):
+            print(f"left out, no ids: {folder}")
+            continue
+        for value in ids:
+            uuid.UUID(value)  # stops here if an id is not valid
+        targets[folder] = {"workspace_id": ids[0], "lakehouse_id": ids[1]}
+    if not targets:
+        raise ValueError("fill in at least one line in TARGETS")
+    return targets
+
+
+def build_table_name():
+    if FULL_TABLE_NAME:
+        return "@replace(replace(item().name, 'pdc__', ''), '__', '_')"
+    return "@last(split(item().name, '__'))"
+
+
+def build_lakehouse(name, workspace_id, lakehouse_id, root_folder):
     return {
-        "name": "target_lakehouse",
+        "name": name,
         "properties": {
             "annotations": [],
             "type": "Lakehouse",
             "typeProperties": {
-                "workspaceId": "@pipeline().parameters.p_workspace_id",
-                "artifactId": "@pipeline().parameters.p_lakehouse_id",
+                "workspaceId": workspace_id,
+                "artifactId": lakehouse_id,
                 "rootFolder": root_folder,
             },
         },
     }
+
+
+def build_landing_lakehouse():
+    return build_lakehouse(
+        "landing_lakehouse", LANDING_WORKSPACE_ID, LANDING_LAKEHOUSE_ID, "Files"
+    )
+
+
+def build_target_lakehouse():
+    return build_lakehouse(
+        "target_lakehouse", f"@{TARGET}.workspace_id", f"@{TARGET}.lakehouse_id", "Tables"
+    )
 
 
 def build_set_batch():
@@ -89,7 +156,7 @@ def build_get_folders():
             "datasetSettings": {
                 "annotations": [],
                 "type": "Binary",
-                "linkedService": build_lakehouse("Files"),
+                "linkedService": build_landing_lakehouse(),
                 "typeProperties": {
                     "location": {
                         "type": "LakehouseLocation",
@@ -139,7 +206,7 @@ def build_load_table():
                 "datasetSettings": {
                     "annotations": [],
                     "type": "Parquet",
-                    "linkedService": build_lakehouse("Files"),
+                    "linkedService": build_landing_lakehouse(),
                     "typeProperties": {
                         "location": {"type": "LakehouseLocation"},
                         "compressionCodec": "snappy",
@@ -155,8 +222,8 @@ def build_load_table():
                 "datasetSettings": {
                     "annotations": [],
                     "type": "LakehouseTable",
-                    "linkedService": build_lakehouse("Tables"),
-                    "typeProperties": {"table": expression("@item().name")},
+                    "linkedService": build_target_lakehouse(),
+                    "typeProperties": {"table": expression(build_table_name())},
                     "schema": [],
                 },
             },
@@ -180,7 +247,6 @@ def build_each_table():
 
 
 def build_pipeline():
-    parameter_names = ["p_folder", "p_workspace_id", "p_lakehouse_id"]
     return {
         "properties": {
             "activities": [
@@ -191,7 +257,8 @@ def build_pipeline():
                 build_each_table(),
             ],
             "parameters": {
-                name: {"type": "string", "defaultValue": ""} for name in parameter_names
+                "p_folder": {"type": "string", "defaultValue": ""},
+                "p_targets": {"type": "object", "defaultValue": build_targets()},
             },
             "variables": {"batch_id": {"type": "String"}},
             "concurrency": 1,
@@ -269,6 +336,9 @@ def export_definition(session, pipelines_url):
 
 
 def main():
+    for value in (WORKSPACE_ID, LANDING_WORKSPACE_ID, LANDING_LAKEHOUSE_ID):
+        uuid.UUID(value)  # stops here if an id is missing
+
     session = requests.Session()
     session.headers["Authorization"] = f"Bearer {get_token()}"
     pipelines_url = f"{API_URL}/workspaces/{WORKSPACE_ID}/dataPipelines"
