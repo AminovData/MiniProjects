@@ -14,6 +14,7 @@ transformed/pdc/<country>/<department>/<table>/*.parquet
 """
 import json
 import os
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -22,12 +23,14 @@ import boto3
 from azure.core.exceptions import ResourceNotFoundError
 from azure.identity import ClientSecretCredential
 from azure.storage.filedatalake import DataLakeServiceClient
+from botocore.config import Config
 
 ONELAKE_URL = "https://onelake.dfs.fabric.microsoft.com"
 ROOT_FOLDER = "transformed"
 PDC_FOLDER = "pdc"
-FILES_IN_PARALLEL = 8
+FILES_IN_PARALLEL = 8  # more is not always faster, too many cause timeouts
 CHUNK_SIZE = 16 * 1024 * 1024  # keeps the memory small with several files at once
+TRIES_PER_FILE = 4
 STOP_SECONDS = 60  # starts no new file when less time is left
 
 
@@ -35,7 +38,10 @@ def get_lakehouse_client(workspace_id):
     credential = ClientSecretCredential(
         os.environ["TENANT_ID"], os.environ["CLIENT_ID"], os.environ["CLIENT_SECRET"]
     )
-    service = DataLakeServiceClient(ONELAKE_URL, credential=credential)
+    # many uploads share the network, so one connection may need more time
+    service = DataLakeServiceClient(
+        ONELAKE_URL, credential=credential, connection_timeout=60, read_timeout=300
+    )
     return service.get_file_system_client(workspace_id)
 
 
@@ -84,21 +90,30 @@ def is_copied(target, file):
     return properties.size == file["size"] and properties.last_modified > file["changed"]
 
 
-def copy_file(s3, lakehouse, bucket, file, target_path, get_seconds_left):
-    if get_seconds_left() < STOP_SECONDS:
-        raise TimeoutError("time is over")
-
-    target = lakehouse.get_file_client(target_path)
-    if is_copied(target, file):
-        return
+def upload_file(s3, target, bucket, file):
     source = s3.get_object(Bucket=bucket, Key=file["key"])
     target.upload_data(
         source["Body"], length=file["size"], overwrite=True, chunk_size=CHUNK_SIZE
     )
-
     copied_size = target.get_file_properties().size
     if copied_size != file["size"]:
-        raise RuntimeError(f"{target_path}: size is {copied_size}, expected {file['size']}")
+        raise RuntimeError(f"size is {copied_size}, expected {file['size']}")
+
+
+def copy_file(s3, lakehouse, bucket, file, target_path, get_seconds_left):
+    target = lakehouse.get_file_client(target_path)
+    for attempt in range(1, TRIES_PER_FILE + 1):
+        if get_seconds_left() < STOP_SECONDS:
+            raise TimeoutError("time is over")
+        try:
+            if not is_copied(target, file):
+                upload_file(s3, target, bucket, file)
+            return
+        except Exception as error:
+            print(f"try {attempt} failed: {file['key']}: {type(error).__name__}: {error}")
+            if attempt == TRIES_PER_FILE:
+                raise RuntimeError(f"{file['key']}: {type(error).__name__}: {error}") from error
+            time.sleep(5 * attempt)
 
 
 def write_json(lakehouse, path, content):
@@ -204,7 +219,10 @@ def list_requested_files(s3, bucket, prefixes):
 
 def copy_folders(bucket, prefixes, workspace_id, lakehouse_id, run_id, get_seconds_left,
                  batch_id=None):
-    s3 = boto3.client("s3")
+    s3 = boto3.client("s3", config=Config(
+        max_pool_connections=FILES_IN_PARALLEL + 2, connect_timeout=60, read_timeout=300,
+        retries={"max_attempts": 10, "mode": "standard"},
+    ))
     lakehouse = get_lakehouse_client(workspace_id)
 
     files = list_requested_files(s3, bucket, prefixes)
@@ -252,7 +270,6 @@ if __name__ == "__main__":
         get_seconds_left=lambda: float("inf"),
         batch_id=os.environ.get("BATCH_ID"),
     )
-
 {
   "bucket": "my-bucket",
   "prefixes": ["transformed/sales"],
