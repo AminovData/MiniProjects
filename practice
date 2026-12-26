@@ -15,34 +15,126 @@ transformed/pdc/<country>/<department>/<table>/*.parquet
 import json
 import os
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from threading import Lock
 
 import boto3
-from azure.core.exceptions import ResourceNotFoundError
-from azure.identity import ClientSecretCredential
-from azure.storage.filedatalake import DataLakeServiceClient
 from botocore.config import Config
 
+LOGIN_URL = "https://login.microsoftonline.com"
 ONELAKE_URL = "https://onelake.dfs.fabric.microsoft.com"
 ROOT_FOLDER = "transformed"
 PDC_FOLDER = "pdc"
 FILES_IN_PARALLEL = 8  # more is not always faster, too many cause timeouts
 CHUNK_SIZE = 16 * 1024 * 1024  # keeps the memory small with several files at once
 TRIES_PER_FILE = 4
+TRIES_PER_REQUEST = 3
+REQUEST_TIMEOUT = 120  # seconds without any progress
 STOP_SECONDS = 60  # starts no new file when less time is left
 
 
-def get_lakehouse_client(workspace_id):
-    credential = ClientSecretCredential(
-        os.environ["TENANT_ID"], os.environ["CLIENT_ID"], os.environ["CLIENT_SECRET"]
-    )
-    # many uploads share the network, so one connection may need more time
-    service = DataLakeServiceClient(
-        ONELAKE_URL, credential=credential, connection_timeout=60, read_timeout=300
-    )
-    return service.get_file_system_client(workspace_id)
+def send_request(method, url, headers, data=None):
+    """returns the headers and the content of the answer"""
+    for attempt in range(1, TRIES_PER_REQUEST + 1):
+        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+                return response.headers, response.read()
+        except urllib.error.HTTPError as error:
+            text = error.read().decode("utf-8", "replace")[:500]
+            if error.code == 404:
+                raise FileNotFoundError(url) from None
+            # 429 and 5xx mean that fabric is busy
+            if attempt == TRIES_PER_REQUEST or (error.code != 429 and error.code < 500):
+                raise RuntimeError(f"{method} {url}: {error.code} {text}") from None
+            wait = error.headers.get("Retry-After", "")
+            time.sleep(min(int(wait), 60) if wait.isdigit() else 5 * attempt)
+        except OSError as error:  # timeouts and lost connections
+            if attempt == TRIES_PER_REQUEST:
+                raise RuntimeError(f"{method} {url}: {type(error).__name__}: {error}") from error
+            time.sleep(5 * attempt)
+
+
+class Lakehouse:
+    """reads and writes files of one fabric workspace through onelake"""
+
+    def __init__(self, workspace_id):
+        self.workspace_url = f"{ONELAKE_URL}/{workspace_id}"
+        self.token = None
+        self.token_end = 0
+        self.lock = Lock()
+
+    def get_token(self):
+        with self.lock:
+            if time.time() > self.token_end:
+                data = urllib.parse.urlencode({
+                    "grant_type": "client_credentials",
+                    "client_id": os.environ["CLIENT_ID"],
+                    "client_secret": os.environ["CLIENT_SECRET"],
+                    "scope": "https://storage.azure.com/.default",
+                }).encode("ascii")
+                url = f"{LOGIN_URL}/{os.environ['TENANT_ID']}/oauth2/v2.0/token"
+                _, content = send_request("POST", url, {}, data)
+                answer = json.loads(content)
+                self.token = answer["access_token"]
+                self.token_end = time.time() + int(answer["expires_in"]) - 300
+            return self.token
+
+    def send(self, method, path="", parameters=None, data=None):
+        url = self.workspace_url
+        if path:
+            url += "/" + urllib.parse.quote(path)
+        if parameters:
+            url += "?" + urllib.parse.urlencode(parameters)
+        headers = {
+            "Authorization": f"Bearer {self.get_token()}",
+            "x-ms-version": "2021-06-08",
+            "Content-Type": "application/octet-stream",
+        }
+        return send_request(method, url, headers, data)
+
+    def upload(self, path, chunks):
+        # onelake shows the content only after the flush at the end
+        self.send("PUT", path, {"resource": "file"}, b"")
+        position = 0
+        for chunk in chunks:
+            self.send("PATCH", path, {"action": "append", "position": position}, chunk)
+            position += len(chunk)
+        self.send("PATCH", path, {"action": "flush", "position": position, "close": "true"}, b"")
+
+    def get_info(self, path):
+        """returns size and time of the last change, or None if the file does not exist"""
+        try:
+            headers, _ = self.send("HEAD", path)
+        except FileNotFoundError:
+            return None
+        return int(headers["Content-Length"]), parsedate_to_datetime(headers["Last-Modified"])
+
+    def list_paths(self, folder, recursive):
+        parameters = {
+            "resource": "filesystem", "directory": folder, "recursive": str(recursive).lower()
+        }
+        paths = []
+        while True:
+            try:
+                headers, content = self.send("GET", parameters=parameters)
+            except FileNotFoundError:
+                return []
+            paths += [item["name"] for item in json.loads(content).get("paths", [])]
+            # long lists come in several pages
+            next_page = headers.get("x-ms-continuation")
+            if not next_page:
+                return paths
+            parameters["continuation"] = next_page
+
+    def delete(self, path):
+        self.send("DELETE", path)
 
 
 def split_key(key):
@@ -81,33 +173,30 @@ def list_parquet_files(s3, bucket, prefix):
     return files
 
 
-def is_copied(target, file):
-    try:
-        properties = target.get_file_properties()
-    except ResourceNotFoundError:
+def is_copied(lakehouse, path, file):
+    info = lakehouse.get_info(path)
+    if info is None:
         return False
+    size, changed = info
     # a file that changed in s3 after the copy is copied again
-    return properties.size == file["size"] and properties.last_modified > file["changed"]
+    return size == file["size"] and changed > file["changed"]
 
 
-def upload_file(s3, target, bucket, file):
-    source = s3.get_object(Bucket=bucket, Key=file["key"])
-    target.upload_data(
-        source["Body"], length=file["size"], overwrite=True, chunk_size=CHUNK_SIZE
-    )
-    copied_size = target.get_file_properties().size
+def upload_file(s3, lakehouse, bucket, file, target_path):
+    source = s3.get_object(Bucket=bucket, Key=file["key"])["Body"]
+    lakehouse.upload(target_path, iter(lambda: source.read(CHUNK_SIZE), b""))
+    copied_size, _ = lakehouse.get_info(target_path)
     if copied_size != file["size"]:
         raise RuntimeError(f"size is {copied_size}, expected {file['size']}")
 
 
 def copy_file(s3, lakehouse, bucket, file, target_path, get_seconds_left):
-    target = lakehouse.get_file_client(target_path)
     for attempt in range(1, TRIES_PER_FILE + 1):
         if get_seconds_left() < STOP_SECONDS:
             raise TimeoutError("time is over")
         try:
-            if not is_copied(target, file):
-                upload_file(s3, target, bucket, file)
+            if not is_copied(lakehouse, target_path, file):
+                upload_file(s3, lakehouse, bucket, file, target_path)
             return
         except Exception as error:
             print(f"try {attempt} failed: {file['key']}: {type(error).__name__}: {error}")
@@ -118,7 +207,7 @@ def copy_file(s3, lakehouse, bucket, file, target_path, get_seconds_left):
 
 def write_json(lakehouse, path, content):
     data = json.dumps(content, indent=2, default=str).encode("utf-8")
-    lakehouse.get_file_client(path).upload_data(data, overwrite=True)
+    lakehouse.upload(path, [data])
 
 
 def build_overview(files):
@@ -168,29 +257,19 @@ def copy_files(s3, lakehouse, bucket, files, batch_path, get_seconds_left):
 def delete_old_files(lakehouse, batch_path, files):
     # if s3 changed between two tries, files that are gone in s3 must not be loaded
     expected = {(file["table_name"], file["file_name"]) for file in files}
-    for path in list(lakehouse.get_paths(batch_path)):
-        folder_and_file = tuple(path.name.split("/")[-2:])
-        is_old = path.name.endswith(".parquet") and folder_and_file not in expected
-        if is_old or path.name.endswith("/_ERROR.json"):
-            lakehouse.get_file_client(path.name).delete_file()
-
-
-def batch_exists(lakehouse, batch_path):
-    try:
-        lakehouse.get_file_client(f"{batch_path}/_STARTED.json").get_file_properties()
-        return True
-    except ResourceNotFoundError:
-        return False
+    for path in lakehouse.list_paths(batch_path, recursive=True):
+        folder_name, file_name = path.split("/")[-2:]
+        is_old = path.endswith(".parquet") and (folder_name, file_name) not in expected
+        if is_old or file_name == "_ERROR.json":
+            lakehouse.delete(f"{batch_path}/{folder_name}/{file_name}" if is_old
+                             else f"{batch_path}/_ERROR.json")
 
 
 def find_batch_id(lakehouse, landing_path, run_id):
     """a new try of the same lambda call continues in the same folder"""
-    try:
-        for path in lakehouse.get_paths(landing_path, recursive=False):
-            if path.name.endswith(f"_{run_id}"):
-                return path.name.split("/")[-1]
-    except ResourceNotFoundError:
-        pass  # first batch, the landing folder does not exist yet
+    for path in lakehouse.list_paths(landing_path, recursive=False):
+        if path.endswith(f"_{run_id}"):
+            return path.split("/")[-1]
     start_time = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H%M%S")
     return f"{start_time}_{run_id}"
 
@@ -223,7 +302,7 @@ def copy_folders(bucket, prefixes, workspace_id, lakehouse_id, run_id, get_secon
         max_pool_connections=FILES_IN_PARALLEL + 2, connect_timeout=60, read_timeout=300,
         retries={"max_attempts": 10, "mode": "standard"},
     ))
-    lakehouse = get_lakehouse_client(workspace_id)
+    lakehouse = Lakehouse(workspace_id)
 
     files = list_requested_files(s3, bucket, prefixes)
     if not files:
@@ -235,7 +314,7 @@ def copy_folders(bucket, prefixes, workspace_id, lakehouse_id, run_id, get_secon
     batch_path = f"{landing_path}/{batch_id}"
     print(f"batch_id: {batch_id}, files: {len(files)}")
 
-    is_new = not given_batch and not batch_exists(lakehouse, batch_path)
+    is_new = not given_batch and lakehouse.get_info(f"{batch_path}/_STARTED.json") is None
     write_json(lakehouse, f"{batch_path}/_STARTED.json", build_overview(files))
 
     # any error stops here, so _SUCCESS is never written for a broken batch
@@ -246,7 +325,7 @@ def copy_folders(bucket, prefixes, workspace_id, lakehouse_id, run_id, get_secon
     write_json(lakehouse, f"{batch_path}/_MANIFEST.json", build_manifest(batch_id, files))
 
     # must stay the last upload, it starts the fabric pipeline
-    lakehouse.get_file_client(f"{batch_path}/_SUCCESS").upload_data(b"ok", overwrite=True)
+    lakehouse.upload(f"{batch_path}/_SUCCESS", [b"ok"])
     print(f"batch {batch_id} finished")
     return {"batch_id": batch_id, "files": len(files)}
 
@@ -270,9 +349,3 @@ if __name__ == "__main__":
         get_seconds_left=lambda: float("inf"),
         batch_id=os.environ.get("BATCH_ID"),
     )
-{
-  "bucket": "my-bucket",
-  "prefixes": ["transformed/sales"],
-  "workspace_id": "<landing workspace id>",
-  "lakehouse_id": "<landing lakehouse id>"
-}
