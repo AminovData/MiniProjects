@@ -15,15 +15,20 @@ transformed/pdc/<country>/<department>/<table>/*.parquet
 import json
 import os
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
 import boto3
+from azure.core.exceptions import ResourceNotFoundError
 from azure.identity import ClientSecretCredential
 from azure.storage.filedatalake import DataLakeServiceClient
 
 ONELAKE_URL = "https://onelake.dfs.fabric.microsoft.com"
 ROOT_FOLDER = "transformed"
 PDC_FOLDER = "pdc"
+FILES_IN_PARALLEL = 8
+CHUNK_SIZE = 16 * 1024 * 1024  # keeps the memory small with several files at once
+STOP_SECONDS = 60  # starts no new file when less time is left
 
 
 def get_lakehouse_client(workspace_id):
@@ -63,20 +68,116 @@ def list_parquet_files(s3, bucket, prefix):
             files.append({
                 "key": item["Key"],
                 "size": item["Size"],
+                "changed": item["LastModified"],
                 "table_name": table_name,
                 "file_name": file_name,
             })
     return files
 
 
-def copy_file(s3, lakehouse, bucket, file, target_path):
-    source = s3.get_object(Bucket=bucket, Key=file["key"])
+def is_copied(target, file):
+    try:
+        properties = target.get_file_properties()
+    except ResourceNotFoundError:
+        return False
+    # a file that changed in s3 after the copy is copied again
+    return properties.size == file["size"] and properties.last_modified > file["changed"]
+
+
+def copy_file(s3, lakehouse, bucket, file, target_path, get_seconds_left):
+    if get_seconds_left() < STOP_SECONDS:
+        raise TimeoutError("time is over")
+
     target = lakehouse.get_file_client(target_path)
-    target.upload_data(source["Body"], length=file["size"], overwrite=True)
+    if is_copied(target, file):
+        return
+    source = s3.get_object(Bucket=bucket, Key=file["key"])
+    target.upload_data(
+        source["Body"], length=file["size"], overwrite=True, chunk_size=CHUNK_SIZE
+    )
 
     copied_size = target.get_file_properties().size
     if copied_size != file["size"]:
         raise RuntimeError(f"{target_path}: size is {copied_size}, expected {file['size']}")
+
+
+def write_json(lakehouse, path, content):
+    data = json.dumps(content, indent=2, default=str).encode("utf-8")
+    lakehouse.get_file_client(path).upload_data(data, overwrite=True)
+
+
+def build_overview(files):
+    """shows for each table what was found in s3"""
+    tables = {}
+    for file in files:
+        tables.setdefault(file["table_name"], []).append(file)
+    return {
+        "files": len(files),
+        "size_gb": round(sum(file["size"] for file in files) / 1024 ** 3, 2),
+        "tables": {
+            name: {
+                "files": len(group),
+                "size_gb": round(sum(file["size"] for file in group) / 1024 ** 3, 2),
+                "oldest_file": min(file["changed"] for file in group),
+                "newest_file": max(file["changed"] for file in group),
+            }
+            for name, group in tables.items()
+        },
+    }
+
+
+def copy_files(s3, lakehouse, bucket, files, batch_path, get_seconds_left):
+    with ThreadPoolExecutor(FILES_IN_PARALLEL) as executor:
+        copies = [
+            executor.submit(
+                copy_file, s3, lakehouse, bucket, file,
+                f"{batch_path}/{file['table_name']}/{file['file_name']}", get_seconds_left,
+            )
+            for file in files
+        ]
+        number = 0
+        try:
+            for number, copy in enumerate(as_completed(copies), start=1):
+                copy.result()
+                print(f"{number}/{len(files)} files are in the lakehouse")
+        except BaseException as error:
+            print(f"stopped: {type(error).__name__}: {error}")
+            executor.shutdown(wait=False, cancel_futures=True)
+            write_json(lakehouse, f"{batch_path}/_ERROR.json", {
+                "error": f"{type(error).__name__}: {error}",
+                "copied": f"{max(number - 1, 0)} of {len(files)} files",
+            })
+            raise
+
+
+def delete_old_files(lakehouse, batch_path, files):
+    # if s3 changed between two tries, files that are gone in s3 must not be loaded
+    expected = {(file["table_name"], file["file_name"]) for file in files}
+    for path in list(lakehouse.get_paths(batch_path)):
+        folder_and_file = tuple(path.name.split("/")[-2:])
+        is_old = path.name.endswith(".parquet") and folder_and_file not in expected
+        if is_old or path.name.endswith("/_ERROR.json"):
+            lakehouse.get_file_client(path.name).delete_file()
+
+
+def batch_exists(lakehouse, batch_path):
+    try:
+        lakehouse.get_file_client(f"{batch_path}/_STARTED.json").get_file_properties()
+        return True
+    except ResourceNotFoundError:
+        return False
+
+
+def find_batch_id(lakehouse, landing_path, run_id):
+    """a new try of the same lambda call continues in the same folder"""
+    try:
+        for path in lakehouse.get_paths(landing_path, recursive=False):
+            if path.name.endswith(f"_{run_id}"):
+                return path.name.split("/")[-1]
+    except ResourceNotFoundError:
+        pass  # first batch, the landing folder does not exist yet
+    start_time = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H%M%S")
+    return f"{start_time}_{run_id}"
 
 
 def build_manifest(batch_id, files):
@@ -101,29 +202,30 @@ def list_requested_files(s3, bucket, prefixes):
     return list(files.values())
 
 
-def copy_folders(bucket, prefixes, workspace_id, lakehouse_id):
+def copy_folders(bucket, prefixes, workspace_id, lakehouse_id, run_id, get_seconds_left,
+                 batch_id=None):
     s3 = boto3.client("s3")
     lakehouse = get_lakehouse_client(workspace_id)
-
-    # the random part keeps two schedules apart that start in the same second
-    start_time = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H%M%S")
-    batch_id = f"{start_time}_{uuid.uuid4().hex[:6]}"
-    batch_path = f"{lakehouse_id}/Files/landing/{batch_id}"
 
     files = list_requested_files(s3, bucket, prefixes)
     if not files:
         raise ValueError("prefixes is empty")
 
-    # any error stops here, so _SUCCESS is never written for a broken batch
-    for number, file in enumerate(files, start=1):
-        target_path = f"{batch_path}/{file['table_name']}/{file['file_name']}"
-        copy_file(s3, lakehouse, bucket, file, target_path)
-        print(f"{number}/{len(files)} copied: {file['table_name']}/{file['file_name']}")
+    landing_path = f"{lakehouse_id}/Files/landing"
+    given_batch = bool(batch_id)
+    batch_id = batch_id or find_batch_id(lakehouse, landing_path, run_id)
+    batch_path = f"{landing_path}/{batch_id}"
+    print(f"batch_id: {batch_id}, files: {len(files)}")
 
-    manifest = json.dumps(build_manifest(batch_id, files), indent=2)
-    lakehouse.get_file_client(f"{batch_path}/_MANIFEST.json").upload_data(
-        manifest.encode("utf-8"), overwrite=True
-    )
+    is_new = not given_batch and not batch_exists(lakehouse, batch_path)
+    write_json(lakehouse, f"{batch_path}/_STARTED.json", build_overview(files))
+
+    # any error stops here, so _SUCCESS is never written for a broken batch
+    copy_files(s3, lakehouse, bucket, files, batch_path, get_seconds_left)
+    if not is_new:
+        delete_old_files(lakehouse, batch_path, files)
+
+    write_json(lakehouse, f"{batch_path}/_MANIFEST.json", build_manifest(batch_id, files))
 
     # must stay the last upload, it starts the fabric pipeline
     lakehouse.get_file_client(f"{batch_path}/_SUCCESS").upload_data(b"ok", overwrite=True)
@@ -133,17 +235,23 @@ def copy_folders(bucket, prefixes, workspace_id, lakehouse_id):
 
 def lambda_handler(event, context):
     return copy_folders(
-        event["bucket"], event["prefixes"], event["workspace_id"], event["lakehouse_id"]
+        event["bucket"], event["prefixes"], event["workspace_id"], event["lakehouse_id"],
+        # aws keeps this id when it tries the same call again
+        run_id=context.aws_request_id.replace("-", "")[:12],
+        get_seconds_left=lambda: context.get_remaining_time_in_millis() / 1000,
+        batch_id=event.get("batch_id"),
     )
 
 
 if __name__ == "__main__":
-    # same code on a machine
+    # same code on a machine, without a time limit
     copy_folders(
         os.environ["BUCKET"], os.environ["PREFIXES"].split(","),
         os.environ["WORKSPACE_ID"], os.environ["LAKEHOUSE_ID"],
+        run_id=uuid.uuid4().hex[:12],
+        get_seconds_left=lambda: float("inf"),
+        batch_id=os.environ.get("BATCH_ID"),
     )
-
 
 {
   "bucket": "my-bucket",
