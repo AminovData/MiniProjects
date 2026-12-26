@@ -1,0 +1,282 @@
+import base64
+import json
+import time
+
+import requests
+
+# workspace where the pipeline is created
+WORKSPACE_ID = "<your workspace id>"
+# "create" builds or updates the pipeline, "export" prints its definition
+ACTION = "create"
+
+API_URL = "https://api.fabric.microsoft.com/v1"
+PIPELINE_NAME = "pl_load_batch"
+PIPELINE_FILE = "pipeline-content.json"
+LANDING_FOLDER = "landing"
+TABLES_IN_PARALLEL = 5
+
+
+# ---------- pipeline definition ----------
+
+def expression(text):
+    return {"value": text, "type": "Expression"}
+
+
+def after(activity_name):
+    return [{"activity": activity_name, "dependencyConditions": ["Succeeded"]}]
+
+
+def build_lakehouse(root_folder):
+    # the target lakehouse comes from the pipeline parameters
+    return {
+        "name": "target_lakehouse",
+        "properties": {
+            "annotations": [],
+            "type": "Lakehouse",
+            "typeProperties": {
+                "workspaceId": "@pipeline().parameters.p_workspace_id",
+                "artifactId": "@pipeline().parameters.p_lakehouse_id",
+                "rootFolder": root_folder,
+            },
+        },
+    }
+
+
+def build_set_batch():
+    return {
+        "name": "Set batch",
+        "type": "SetVariable",
+        "dependsOn": [],
+        "typeProperties": {
+            "variableName": "batch_id",
+            "value": expression(
+                "@last(split(coalesce(pipeline()?.TriggerEvent?.FolderPath, "
+                "pipeline().parameters.p_folder), '/'))"
+            ),
+        },
+    }
+
+
+def build_check_batch():
+    # without a batch name the whole landing folder would be loaded
+    return {
+        "name": "Check batch",
+        "type": "IfCondition",
+        "dependsOn": after("Set batch"),
+        "typeProperties": {
+            "expression": expression("@empty(variables('batch_id'))"),
+            "ifTrueActivities": [{
+                "name": "No batch folder",
+                "type": "Fail",
+                "dependsOn": [],
+                "typeProperties": {
+                    "message": "batch folder is empty, enter a value for p_folder",
+                    "errorCode": "NO_BATCH",
+                },
+            }],
+        },
+    }
+
+
+def build_get_folders():
+    return {
+        "name": "Get folders",
+        "type": "GetMetadata",
+        "dependsOn": after("Check batch"),
+        "policy": {"timeout": "0.00:10:00", "retry": 2, "retryIntervalInSeconds": 30},
+        "typeProperties": {
+            "fieldList": ["childItems"],
+            "datasetSettings": {
+                "annotations": [],
+                "type": "Binary",
+                "linkedService": build_lakehouse("Files"),
+                "typeProperties": {
+                    "location": {
+                        "type": "LakehouseLocation",
+                        "folderPath": expression(
+                            f"@concat('{LANDING_FOLDER}/', variables('batch_id'))"
+                        ),
+                    }
+                },
+            },
+            "storeSettings": {"type": "LakehouseReadSettings", "recursive": True},
+            "formatSettings": {"type": "BinaryReadSettings"},
+        },
+    }
+
+
+def build_only_folders():
+    return {
+        "name": "Only folders",
+        "type": "Filter",
+        "dependsOn": after("Get folders"),
+        "typeProperties": {
+            "items": expression("@activity('Get folders').output.childItems"),
+            "condition": expression("@equals(item().type, 'Folder')"),
+        },
+    }
+
+
+def build_load_table():
+    return {
+        "name": "Load table",
+        "type": "Copy",
+        "dependsOn": [],
+        "policy": {"timeout": "0.12:00:00", "retry": 2, "retryIntervalInSeconds": 30},
+        "typeProperties": {
+            "source": {
+                "type": "ParquetSource",
+                "storeSettings": {
+                    "type": "LakehouseReadSettings",
+                    "recursive": True,
+                    "wildcardFolderPath": expression(
+                        f"@concat('{LANDING_FOLDER}/', variables('batch_id'), '/', item().name)"
+                    ),
+                    "wildcardFileName": "*.parquet",
+                    "enablePartitionDiscovery": False,
+                },
+                "formatSettings": {"type": "ParquetReadSettings"},
+                "datasetSettings": {
+                    "annotations": [],
+                    "type": "Parquet",
+                    "linkedService": build_lakehouse("Files"),
+                    "typeProperties": {
+                        "location": {"type": "LakehouseLocation"},
+                        "compressionCodec": "snappy",
+                    },
+                    "schema": [],
+                },
+            },
+            "sink": {
+                "type": "LakehouseTableSink",
+                # replaces data and columns
+                "tableActionOption": "OverwriteSchema",
+                "partitionOption": "None",
+                "datasetSettings": {
+                    "annotations": [],
+                    "type": "LakehouseTable",
+                    "linkedService": build_lakehouse("Tables"),
+                    "typeProperties": {"table": expression("@item().name")},
+                    "schema": [],
+                },
+            },
+            "enableStaging": False,
+        },
+    }
+
+
+def build_each_table():
+    return {
+        "name": "Each table",
+        "type": "ForEach",
+        "dependsOn": after("Only folders"),
+        "typeProperties": {
+            "items": expression("@activity('Only folders').output.value"),
+            "isSequential": False,
+            "batchCount": TABLES_IN_PARALLEL,
+            "activities": [build_load_table()],
+        },
+    }
+
+
+def build_pipeline():
+    parameter_names = ["p_folder", "p_workspace_id", "p_lakehouse_id"]
+    return {
+        "properties": {
+            "activities": [
+                build_set_batch(),
+                build_check_batch(),
+                build_get_folders(),
+                build_only_folders(),
+                build_each_table(),
+            ],
+            "parameters": {
+                name: {"type": "string", "defaultValue": ""} for name in parameter_names
+            },
+            "variables": {"batch_id": {"type": "String"}},
+            "concurrency": 1,
+        }
+    }
+
+
+# ---------- fabric api ----------
+
+def get_token():
+    # uses the account that runs the notebook
+    return notebookutils.credentials.getToken("pbi")
+
+
+def call_api(session, method, url, body=None):
+    response = session.request(method, url, json=body, timeout=60)
+    if not response.ok:
+        raise RuntimeError(f"{method} {url}: {response.status_code} {response.text}")
+    if response.status_code != 202:
+        return response.json() if response.content else {}
+
+    # fabric finishes the work in the background
+    operation_url = response.headers["Location"]
+    while True:
+        time.sleep(int(response.headers.get("Retry-After", 5)))
+        response = session.get(operation_url, timeout=60)
+        response.raise_for_status()
+        operation = response.json()
+        if operation["status"] == "Failed":
+            raise RuntimeError(f"fabric could not finish: {operation.get('error')}")
+        if operation["status"] == "Succeeded":
+            result = session.get(f"{operation_url}/result", timeout=60)
+            return result.json() if result.ok and result.content else {}
+
+
+def find_pipeline(session, pipelines_url):
+    url = pipelines_url
+    while url:
+        page = call_api(session, "GET", url)
+        for pipeline in page.get("value", []):
+            if pipeline["displayName"] == PIPELINE_NAME:
+                return pipeline["id"]
+        url = page.get("continuationUri")
+    return None
+
+
+def create_or_update(session, pipelines_url):
+    content = json.dumps(build_pipeline()).encode("utf-8")
+    definition = {"parts": [{
+        "path": PIPELINE_FILE,
+        "payload": base64.b64encode(content).decode("ascii"),
+        "payloadType": "InlineBase64",
+    }]}
+
+    pipeline_id = find_pipeline(session, pipelines_url)
+    if pipeline_id:
+        call_api(session, "POST", f"{pipelines_url}/{pipeline_id}/updateDefinition",
+                 {"definition": definition})
+        print(f"updated {PIPELINE_NAME}")
+    else:
+        call_api(session, "POST", pipelines_url,
+                 {"displayName": PIPELINE_NAME, "definition": definition})
+        print(f"created {PIPELINE_NAME}")
+
+
+def export_definition(session, pipelines_url):
+    pipeline_id = find_pipeline(session, pipelines_url)
+    if not pipeline_id:
+        raise RuntimeError(f"{PIPELINE_NAME} not found")
+    result = call_api(session, "POST", f"{pipelines_url}/{pipeline_id}/getDefinition")
+    for part in result["definition"]["parts"]:
+        if part["path"] == PIPELINE_FILE:
+            content = json.loads(base64.b64decode(part["payload"]))
+            print(json.dumps(content, indent=2))
+
+
+def main():
+    session = requests.Session()
+    session.headers["Authorization"] = f"Bearer {get_token()}"
+    pipelines_url = f"{API_URL}/workspaces/{WORKSPACE_ID}/dataPipelines"
+
+    if ACTION == "export":
+        export_definition(session, pipelines_url)
+    else:
+        create_or_update(session, pipelines_url)
+
+
+main()
