@@ -1,5 +1,20 @@
+"""
+copies parquet files from s3 to the landing lakehouse in fabric,
+then writes _SUCCESS as the last file.
+
+prefixes decides what is copied:
+  ["transformed"]                                          everything
+  ["transformed/sales"]                                    one department
+  ["transformed/sales/orders", "transformed/pdc/de/di/stock"]   only these tables
+
+transformed/<department>/<table>/*.parquet
+  -> Files/landing/<batch_id>/<department>__<table>/*.parquet
+transformed/pdc/<country>/<department>/<table>/*.parquet
+  -> Files/landing/<batch_id>/pdc__<country>__<department>__<table>/*.parquet
+"""
 import json
 import os
+import uuid
 from datetime import datetime, timezone
 
 import boto3
@@ -74,17 +89,30 @@ def build_manifest(batch_id, files):
     }
 
 
-def copy_folder(bucket, prefix, workspace_id, lakehouse_id):
+def list_requested_files(s3, bucket, prefixes):
+    files = {}
+    for prefix in prefixes:
+        # the / at the end keeps orders apart from orders_history
+        found = list_parquet_files(s3, bucket, prefix.strip("/") + "/")
+        if not found:
+            raise ValueError(f"no parquet files in s3://{bucket}/{prefix}")
+        for file in found:
+            files[file["key"]] = file  # no double copy if folders overlap
+    return list(files.values())
+
+
+def copy_folders(bucket, prefixes, workspace_id, lakehouse_id):
     s3 = boto3.client("s3")
     lakehouse = get_lakehouse_client(workspace_id)
 
-    prefix = prefix.strip("/") + "/"
-    batch_id = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H%M%S")
+    # the random part keeps two schedules apart that start in the same second
+    start_time = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H%M%S")
+    batch_id = f"{start_time}_{uuid.uuid4().hex[:6]}"
     batch_path = f"{lakehouse_id}/Files/landing/{batch_id}"
 
-    files = list_parquet_files(s3, bucket, prefix)
+    files = list_requested_files(s3, bucket, prefixes)
     if not files:
-        raise ValueError(f"no parquet files in s3://{bucket}/{prefix}")
+        raise ValueError("prefixes is empty")
 
     # any error stops here, so _SUCCESS is never written for a broken batch
     for number, file in enumerate(files, start=1):
@@ -104,14 +132,14 @@ def copy_folder(bucket, prefix, workspace_id, lakehouse_id):
 
 
 def lambda_handler(event, context):
-    return copy_folder(
-        event["bucket"], event["prefix"], event["workspace_id"], event["lakehouse_id"]
+    return copy_folders(
+        event["bucket"], event["prefixes"], event["workspace_id"], event["lakehouse_id"]
     )
 
 
 if __name__ == "__main__":
     # same code on a machine
-    copy_folder(
-        os.environ["BUCKET"], os.environ["PREFIX"],
+    copy_folders(
+        os.environ["BUCKET"], os.environ["PREFIXES"].split(","),
         os.environ["WORKSPACE_ID"], os.environ["LAKEHOUSE_ID"],
     )
