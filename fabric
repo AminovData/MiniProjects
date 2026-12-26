@@ -160,7 +160,8 @@ def build_get_folders():
         "dependsOn": after("Check batch"),
         "policy": {"timeout": "0.00:10:00", "retry": 2, "retryIntervalInSeconds": 30},
         "typeProperties": {
-            "fieldList": ["childItems"],
+            # with "exists" a deleted folder is no error, the same event can come twice
+            "fieldList": ["exists", "childItems"],
             "datasetSettings": {
                 "annotations": [],
                 "type": "Binary",
@@ -186,7 +187,9 @@ def build_only_folders():
         "type": "Filter",
         "dependsOn": after("Get folders"),
         "typeProperties": {
-            "items": expression("@activity('Get folders').output.childItems"),
+            "items": expression(
+                "@coalesce(activity('Get folders').output?.childItems, json('[]'))"
+            ),
             "condition": expression("@equals(item().type, 'Folder')"),
         },
     }
@@ -240,12 +243,11 @@ def build_load_table():
     }
 
 
-def build_delete_files():
-    # runs only after the table is loaded, files of a failed table are kept
+def build_delete_folder(name, folder_path, depends_on):
     return {
-        "name": "Delete files",
+        "name": name,
         "type": "Delete",
-        "dependsOn": after("Load table"),
+        "dependsOn": depends_on,
         "policy": {"timeout": "0.00:30:00", "retry": 2, "retryIntervalInSeconds": 30},
         "typeProperties": {
             "datasetSettings": {
@@ -255,9 +257,7 @@ def build_delete_files():
                 "typeProperties": {
                     "location": {
                         "type": "LakehouseLocation",
-                        "folderPath": expression(
-                            f"@concat('{LANDING_FOLDER}/', variables('batch_id'), '/', item().name)"
-                        ),
+                        "folderPath": expression(folder_path),
                     }
                 },
             },
@@ -267,6 +267,34 @@ def build_delete_files():
                 "recursive": True,
                 "enablePartitionDiscovery": False,
             },
+        },
+    }
+
+
+def build_delete_files():
+    # runs only after the table is loaded, files of a failed table are kept
+    return build_delete_folder(
+        "Delete files",
+        f"@concat('{LANDING_FOLDER}/', variables('batch_id'), '/', item().name)",
+        after("Load table"),
+    )
+
+
+def build_clean_up():
+    # runs only if all tables are loaded
+    return {
+        "name": "Clean up",
+        "type": "IfCondition",
+        "dependsOn": after("Each table"),
+        "typeProperties": {
+            "expression": expression("@activity('Get folders').output.exists"),
+            "ifTrueActivities": [
+                build_delete_folder(
+                    "Delete batch",
+                    f"@concat('{LANDING_FOLDER}/', variables('batch_id'))",
+                    [],
+                )
+            ],
         },
     }
 
@@ -402,6 +430,7 @@ def build_pipeline():
                 build_get_folders(),
                 build_only_folders(),
                 build_each_table(),
+                build_clean_up(),
             ],
             "parameters": {
                 "p_folder": {"type": "string", "defaultValue": ""},
