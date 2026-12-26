@@ -143,3 +143,11 @@ if __name__ == "__main__":
         os.environ["BUCKET"], os.environ["PREFIXES"].split(","),
         os.environ["WORKSPACE_ID"], os.environ["LAKEHOUSE_ID"],
     )
+
+
+{
+  "bucket": "my-bucket",
+  "prefixes": ["transformed/sales"],
+  "workspace_id": "<landing workspace id>",
+  "lakehouse_id": "<landing lakehouse id>"
+}
